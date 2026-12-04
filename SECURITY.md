@@ -7,6 +7,8 @@ Overmaps runs on the machine that starts it. It keeps no account and writes no t
 - `nominatim.openstreetmap.org` finds a place by name or address and supplies its city limits.
 - `photon.komoot.io` offers suggestions while you type.
 - `geocoding.geo.census.gov` is asked for U.S. street addresses that include a city and state.
+- `hazards.fema.gov` supplies the flood zones for the Flood zones map. It receives only the coordinates of the map's bounding box, and only when you choose that map.
+- `lehd.ces.census.gov` supplies the jobs files for the Commuting map. It receives only the request for one state's file (which shows the state, not your place), and only when you choose that map.
 - `tigerweb.geo.census.gov` supplies the 2020 Census block groups for the Population and Housing maps. It receives only the coordinates of the map's bounding box, and only when you choose one of those maps.
 - `overpass-api.de`, `overpass.private.coffee`, `maps.mail.ru`, and `ovp.dresel.systems` supply street geometry. The app tries them in turn.
 - `api.openstreetmap.org` is the fallback source of street geometry for small areas.

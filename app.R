@@ -645,6 +645,7 @@ osm_api_get <- function(bb, cap_s, feature_values = hw, extra = NULL) {
   res <- parse_osm_doc(body, opq(bbox = bb))
   if (identical(extra, "lights")) return(keep_lights(res))
   if (identical(extra, "nature")) return(keep_nature(res))
+  if (identical(extra, "places")) return(keep_places(res))
   if (identical(extra, "site")) return(keep_site_extras(res))
   if (!is.null(res$osm_lines) && nrow(res$osm_lines) > 0 && "highway" %in% names(res$osm_lines))
     res$osm_lines <- res$osm_lines[res$osm_lines$highway %in% feature_values, ]
@@ -729,16 +730,99 @@ keep_site_extras <- function(res) {
        n_lamps = if (is.null(lights$osm_points)) 0L else nrow(lights$osm_points), n_lit = length(lit_ids))
 }
 
+# Parking and Food access: parking lots and garages, and the places to eat or buy food, in one request. Parking is drawn as areas and food as points (a food place
+# mapped as a building outline counts as the point at its middle).
+food_amenity <- c("cafe", "restaurant", "fast_food", "bar", "pub", "food_court", "ice_cream", "biergarten")
+food_shop <- c("supermarket", "convenience", "bakery", "greengrocer", "butcher", "deli", "grocery")
+places_query <- function(bb, timeout_s) {
+  box <- sprintf("%.6f,%.6f,%.6f,%.6f", bb[["ymin"]], bb[["xmin"]], bb[["ymax"]], bb[["xmax"]])
+  one <- function(type, k, v) sprintf('%s["%s"~"^(%s)$"](%s);', type, k, v, box)
+  parts <- c(one("way", "amenity", "parking"), one("relation", "amenity", "parking"),
+             one("node", "amenity", paste(food_amenity, collapse = "|")), one("way", "amenity", paste(food_amenity, collapse = "|")),
+             one("node", "shop", paste(food_shop, collapse = "|")), one("way", "shop", paste(food_shop, collapse = "|")))
+  sprintf('[out:xml][timeout:%d];(%s);out body;>;out skel qt;', as.integer(timeout_s), paste(parts, collapse = ""))
+}
+# What a mapped feature is: "parking" for a surface lot or an above-ground garage (underground garages are not on the surface, so they are left out), "food" for a
+# place to eat or buy food, and NA for anything else.
+places_kind <- function(x) {
+  col <- function(k) if (k %in% names(x)) as.character(x[[k]]) else rep(NA_character_, nrow(x))
+  am <- col("amenity"); sh <- col("shop"); pk <- col("parking")
+  out <- rep(NA_character_, nrow(x))
+  out[am %in% food_amenity | sh %in% food_shop] <- "food"
+  out[am %in% "parking" & !(pk %in% "underground")] <- "parking"
+  out
+}
+keep_places <- function(res) {
+  for (k in c("osm_points", "osm_polygons", "osm_multipolygons")) {
+    x <- res[[k]]
+    if (!is.null(x) && nrow(x) > 0) {
+      kind <- places_kind(x); x <- x[!is.na(kind), ]
+      if (nrow(x) > 0) { x <- x[, intersect(c("osm_id", "amenity", "shop", "parking"), names(x))]; res[[k]] <- x } else res[[k]] <- NULL
+    } else res[[k]] <- NULL
+  }
+  res$osm_lines <- NULL
+  res
+}
+
+# Transit: bus, tram, subway, and train routes (relations) and their stops, in one request. The answer is JSON, and the routes come back clipped to the box
+# (out geom with the box), so a train line that crosses a country brings only the part inside the map.
+transit_modes <- c("Bus", "Tram & light rail", "Subway & metro", "Train")
+transit_query <- function(bb, timeout_s) {
+  box <- sprintf("%.6f,%.6f,%.6f,%.6f", bb[["ymin"]], bb[["xmin"]], bb[["ymax"]], bb[["xmax"]])
+  sprintf('[out:json][timeout:%d];relation["route"~"^(bus|trolleybus|tram|light_rail|subway|train)$"](%s);out geom(%s);(node["highway"="bus_stop"](%s);node["railway"~"^(station|halt|tram_stop)$"](%s););out body;',
+          as.integer(timeout_s), box, box, box, box)
+}
+transit_route_mode <- function(r) {
+  r <- as.character(r)[1]
+  if (is.na(r)) NA_character_ else if (r %in% c("bus", "trolleybus")) transit_modes[1] else if (r %in% c("tram", "light_rail")) transit_modes[2] else if (r == "subway") transit_modes[3] else if (r == "train") transit_modes[4] else NA_character_
+}
+transit_stop_mode <- function(tags) {
+  hw <- tags[["highway"]]; rw <- tags[["railway"]]; st <- tags[["station"]]
+  if (isTRUE(hw == "bus_stop")) return(transit_modes[1])
+  if (isTRUE(rw == "tram_stop")) return(transit_modes[2])
+  if (isTRUE(rw %in% c("station", "halt"))) return(if (isTRUE(st == "subway")) transit_modes[3] else if (isTRUE(st %in% c("light_rail", "tram"))) transit_modes[2] else transit_modes[4])
+  NA_character_
+}
+# The runs of a member's geometry, split where a point is missing (a point outside the box has no coordinates).
+transit_runs <- function(g) {
+  num <- function(p, k) if (is.list(p) && !is.null(p[[k]])) suppressWarnings(as.numeric(p[[k]])) else NA_real_
+  lon <- vapply(g, num, 0, k = "lon"); lat <- vapply(g, num, 0, k = "lat")
+  ok <- is.finite(lon) & is.finite(lat); grp <- cumsum(!ok); out <- list()
+  for (k in unique(grp[ok])) { i <- which(ok & grp == k); if (length(i) >= 2) out[[length(out) + 1]] <- cbind(lon[i], lat[i]) }
+  out
+}
+# The answer to transit_query as routes (one multiline per route relation, with its mode and a key for its line) and stops, both in longitude and latitude.
+parse_transit_json <- function(doc) {
+  x <- jsonlite::fromJSON(doc, simplifyVector = FALSE)
+  geoms <- list(); mode <- character(); key <- character(); pts <- list(); pmode <- character()
+  for (e in (x$elements %||% list())) {
+    tg <- e$tags %||% list()
+    if (identical(e$type, "relation")) {
+      m <- transit_route_mode(tg[["route"]]); if (is.na(m)) next
+      runs <- list()
+      for (mb in (e$members %||% list())) if (identical(mb$type, "way") && length(mb$geometry) > 0) runs <- c(runs, transit_runs(mb$geometry))
+      if (length(runs) == 0) next
+      geoms[[length(geoms) + 1]] <- st_multilinestring(runs); mode <- c(mode, m)
+      key <- c(key, as.character(tg[["ref"]] %||% tg[["name"]] %||% e$id %||% (length(key) + 1L)))
+    } else if (identical(e$type, "node") && !is.null(e$lon) && !is.null(e$lat)) {
+      m <- transit_stop_mode(tg); if (is.na(m)) next
+      pts[[length(pts) + 1]] <- st_point(c(as.numeric(e$lon), as.numeric(e$lat))); pmode <- c(pmode, m)
+    }
+  }
+  list(routes = if (length(geoms)) st_sf(mode = factor(mode, levels = transit_modes), key = paste(mode, key), geometry = st_sfc(geoms, crs = 4326)) else NULL,
+       stops = if (length(pts)) st_sf(mode = factor(pmode, levels = transit_modes), geometry = st_sfc(pts, crs = 4326)) else NULL)
+}
+
 overpass_get <- function(url, bb, cap_s, feature_values = hw, extra = NULL) {
   t0 <- Sys.time()
-  if (identical(url, osm_api_url)) return(osm_api_get(bb, cap_s, feature_values, extra))
+  if (identical(url, osm_api_url)) { if (identical(extra, "transit")) stop("this server cannot list transit routes", call. = FALSE); return(osm_api_get(bb, cap_s, feature_values, extra)) }
   overpass_ready(url, check_s = min(6, cap_s / 3))
   left <- max(5, cap_s - as.numeric(difftime(Sys.time(), t0, units = "secs")))
   q <- opq(bbox = bb, timeout = ceiling(left))
   if (is.null(extra)) q <- q |> add_osm_feature(key = "highway", value = feature_values)
   resp <- request(url) |>
     req_user_agent(overpass_ua) |>
-    req_body_form(data = switch(extra %||% "streets", lights = lights_query(bb, ceiling(left)), nature = nature_query(bb, ceiling(left)), site = site_extras_query(bb, ceiling(left)), opq_string(q))) |>
+    req_body_form(data = switch(extra %||% "streets", lights = lights_query(bb, ceiling(left)), nature = nature_query(bb, ceiling(left)), places = places_query(bb, ceiling(left)), transit = transit_query(bb, ceiling(left)), site = site_extras_query(bb, ceiling(left)), opq_string(q))) |>
     req_timeout(left) |>
     req_error(is_error = function(r) FALSE) |>
     req_perform()
@@ -746,10 +830,11 @@ overpass_get <- function(url, bb, cap_s, feature_values = hw, extra = NULL) {
   if (status != 200) stop(sprintf("server answered with status %d", status), call. = FALSE)
   doc <- resp_body_string(resp)
   # Overpass reports a query that ran out of time or memory inside a normal-looking answer.
-  if (grepl("<remark", doc, fixed = TRUE) && grepl("runtime error|timed out|out of memory", doc, ignore.case = TRUE))
+  if ((grepl("<remark", doc, fixed = TRUE) || grepl("\"remark\"", doc, fixed = TRUE)) && grepl("runtime error|timed out|out of memory", doc, ignore.case = TRUE))
     stop("server could not finish the query", call. = FALSE)
+  if (identical(extra, "transit")) return(parse_transit_json(doc))
   res <- parse_osm_doc(doc, q)
-  if (identical(extra, "lights")) keep_lights(res) else if (identical(extra, "nature")) keep_nature(res) else if (identical(extra, "site")) keep_site_extras(res) else res
+  if (identical(extra, "lights")) keep_lights(res) else if (identical(extra, "nature")) keep_nature(res) else if (identical(extra, "places")) keep_places(res) else if (identical(extra, "site")) keep_site_extras(res) else res
 }
 
 overpass_download <- function(bb, area_km2 = 10, mirrors = overpass_mirrors, deadline_s = 180, passes = c(1, 2.2),
@@ -799,7 +884,7 @@ detail_classes <- function(detail) switch(detail, ancient = ancient_hw, paths = 
                                           major = hw[grepl("^(motorway|trunk|primary|secondary)", hw)], hw)
 
 fetch_roads <- function(lon, lat, radius_m, crs_m, shape = NULL, on_try = NULL, detail = "all") {
-  detail <- if (isTRUE(detail %in% c("all", "main", "major", "paths", "ancient", "lights", "nature", "site"))) detail else "all"
+  detail <- if (isTRUE(detail %in% c("all", "main", "major", "paths", "ancient", "lights", "nature", "places", "transit", "site"))) detail else "all"
   center <- st_sfc(st_point(c(lon, lat)), crs = 4326)
   area <- if (is.null(shape)) st_buffer(st_transform(center, crs_m), radius_m + 100) else st_buffer(shape, 100)
   bb <- area |> st_transform(4326) |> st_bbox()
@@ -820,7 +905,7 @@ fetch_roads <- function(lon, lat, radius_m, crs_m, shape = NULL, on_try = NULL, 
   res <- overpass_download(bb, area_km2 = as.numeric(st_area(area)) / 1e6, mirrors = overpass_mirrors_for(bb), on_try = on_try,
                           deadline_s = if (patient) 300 else 180, passes = if (patient) c(1, 2.2, 3.5) else c(1, 2.2),
                           getter = function(u, bb, cap) {
-                            out <- overpass_get(u, bb, cap, feature_values = detail_classes(detail), extra = if (detail %in% c("lights", "nature", "site")) detail else NULL)
+                            out <- overpass_get(u, bb, cap, feature_values = detail_classes(detail), extra = if (detail %in% c("lights", "nature", "places", "transit", "site")) detail else NULL)
                             # A busy mirror can answer with a normal-looking page that holds nothing. For an ancient site, where every place has at least tracks and paths,
                             # that counts as a failure so the next server gets a turn. The main OpenStreetMap site is the exception: its empty answer is believed.
                             if (patient && !identical(u, osm_api_url) && (is.null(out$osm_lines) || nrow(out$osm_lines) == 0)) stop("server answered with no streets", call. = FALSE)
@@ -1016,6 +1101,88 @@ prep_nature <- function(roads, lon, lat, radius_m, crs_m, shape = NULL) {
 load_nature <- function(lon, lat, radius_m, crs_m, shape = NULL) {
   prep_nature(fetch_roads(lon, lat, radius_m, crs_m, shape, detail = "nature"), lon, lat, radius_m, crs_m, shape)
 }
+# Parking and food places for the Parking and Food access maps, clipped to the map and projected to meters.
+prep_places <- function(res, lon, lat, radius_m, crs_m, shape = NULL) {
+  center_m <- st_transform(st_sfc(st_point(c(lon, lat)), crs = 4326), crs_m)
+  clip <- st_make_valid(if (is.null(shape)) st_buffer(center_m, radius_m) else shape)
+  area_km2 <- as.numeric(st_area(clip)) / 1e6
+  lots <- list(); pts <- list()
+  for (k in c("osm_points", "osm_polygons", "osm_multipolygons")) {
+    x <- res[[k]]
+    if (is.null(x) || nrow(x) == 0) next
+    kind <- places_kind(x); ok <- !is.na(kind); if (!any(ok)) next
+    g <- suppressWarnings(st_make_valid(st_transform(st_geometry(x)[ok], crs_m))); kind <- kind[ok]
+    if (any(kind == "parking") && k != "osm_points") lots[[length(lots) + 1]] <- g[kind == "parking"]
+    if (any(kind == "food")) { f <- g[kind == "food"]; pts[[length(pts) + 1]] <- if (k == "osm_points") f else suppressWarnings(st_point_on_surface(f)) }
+  }
+  lots <- if (length(lots)) do.call(c, lots) else NULL; pts <- if (length(pts)) do.call(c, pts) else NULL
+  lot_area <- NULL
+  if (!is.null(lots) && length(lots) > 0) {
+    u <- tryCatch(suppressWarnings(st_intersection(st_make_valid(st_union(lots)), clip)), error = function(e) NULL)
+    u <- if (is.null(u) || length(u) == 0) NULL else suppressWarnings(st_collection_extract(st_make_valid(u), "POLYGON"))
+    if (!is.null(u) && length(u) > 0 && !all(st_is_empty(u))) lot_area <- suppressWarnings(st_union(u))
+  }
+  food <- NULL
+  if (!is.null(pts) && length(pts) > 0) {
+    keep <- lengths(suppressWarnings(st_intersects(pts, clip))) > 0
+    if (any(keep)) food <- st_sf(geometry = pts[keep])
+  }
+  list(lots = lot_area, lots_km2 = if (is.null(lot_area)) 0 else as.numeric(st_area(lot_area)) / 1e6, food = food, n_food = if (is.null(food)) 0L else nrow(food), area_km2 = area_km2)
+}
+load_places <- function(lon, lat, radius_m, crs_m, shape = NULL) {
+  prep_places(fetch_roads(lon, lat, radius_m, crs_m, shape, detail = "places"), lon, lat, radius_m, crs_m, shape)
+}
+# Walking distance from every street piece to the nearest place to eat or buy food. The streets are cut into pieces between junctions; a piece is an edge whose
+# ends are graph nodes, and each food place starts a walk at the point on its nearest piece. Distances are relaxed in rounds until nothing improves or the largest
+# class is passed, so a far corner costs nothing.
+walk_scheme <- function(u = unit_env$u) {
+  if (identical(u, "mi")) list(breaks_m = c(402.336, 804.672, 1207.008, 1609.344), labels = c("Up to 0.25 mi", "0.25 to 0.5 mi", "0.5 to 0.75 mi", "0.75 to 1 mi", "Over 1 mi or none"),
+                              mins = c(5, 10, 15, 20), max_txt = "1 mile")
+  else list(breaks_m = c(400, 800, 1200, 1600), labels = c("Up to 400 m", "400 to 800 m", "800 m to 1.2 km", "1.2 to 1.6 km", "Over 1.6 km or none"), mins = c(5, 10, 15, 20), max_txt = "1.6 km")
+}
+walk_pieces <- function(lines) {
+  if (is.null(lines) || nrow(lines) == 0 || nrow(lines) > max_net_lines) return(NULL)
+  tryCatch({
+    grade <- is_grade_separated(lines)
+    cut_up <- function(i) if (!any(i)) NULL else suppressWarnings(st_cast(st_union(st_geometry(lines)[i]), "LINESTRING"))
+    g <- do.call(c, Filter(Negate(is.null), list(cut_up(!grade), cut_up(grade))))
+    g <- g[!st_is_empty(g)]; if (length(g) == 0) NULL else st_sf(len_m = as.numeric(st_length(g)), geometry = g)
+  }, error = function(e) NULL)
+}
+walk_relax <- function(from, to, w, seed, max_m) {
+  n <- length(seed); a <- c(from, to); b <- c(to, from); ww <- c(w, w); o <- order(b); a <- a[o]; b <- b[o]; ww <- ww[o]
+  rk <- sequence(tabulate(b, n)); k <- if (length(rk)) max(rk) else 0L
+  src <- lapply(seq_len(k), function(j) { v <- rep(n + 1L, n); v[b[rk == j]] <- a[rk == j]; v })
+  wt <- lapply(seq_len(k), function(j) { v <- rep(Inf, n); v[b[rk == j]] <- ww[rk == j]; v })
+  d <- seed; d[d > max_m] <- Inf
+  for (round in seq_len(5000)) {
+    dd <- c(d, Inf); nw <- d
+    for (j in seq_len(k)) nw <- pmin(nw, dd[src[[j]]] + wt[[j]])
+    nw[nw > max_m] <- Inf
+    if (identical(nw, d)) break
+    d <- nw
+  }
+  d
+}
+walk_dist <- function(lines, food, max_m) {
+  pcs <- walk_pieces(lines); if (is.null(pcs) || is.null(food) || nrow(food) == 0) return(NULL)
+  co <- st_coordinates(pcs); first <- !duplicated(co[, "L1"]); last <- !duplicated(co[, "L1"], fromLast = TRUE)
+  key <- function(m) paste(round(m[, "X"], 2), round(m[, "Y"], 2))
+  ka <- key(co[first, , drop = FALSE]); kb <- key(co[last, , drop = FALSE]); ids <- unique(c(ka, kb))
+  from <- match(ka, ids); to <- match(kb, ids)
+  seed <- rep(Inf, length(ids))
+  near <- st_nearest_feature(food, pcs); snap <- as.numeric(st_distance(st_geometry(food), st_geometry(pcs)[near], by_element = TRUE))
+  for (i in which(snap <= 120)) {
+    pc <- near[i]; frac <- tryCatch(as.numeric(st_line_project(st_geometry(pcs)[pc], st_geometry(food)[i], normalized = TRUE)), error = function(e) 0.5)
+    seed[from[pc]] <- min(seed[from[pc]], snap[i] + frac * pcs$len_m[pc]); seed[to[pc]] <- min(seed[to[pc]], snap[i] + (1 - frac) * pcs$len_m[pc])
+  }
+  d <- walk_relax(from, to, pcs$len_m, seed, max_m)
+  da <- d[from]; db <- d[to]
+  pcs$dist_m <- pmin(pmin(da, db) + pcs$len_m / 2, (da + db + pcs$len_m) / 2)      # the middle of the piece
+  pcs$dist_m[!is.finite(pcs$dist_m) | pcs$dist_m > max_m] <- Inf
+  pcs
+}
+
 # Census population for the Population map. The Census Bureau's TIGERweb service returns each 2020 block group with its head count and its land area in one free
 # request that needs no key. A block group holds roughly 600 to 3,000 people, so they are fine enough to show how a place is laid out. The service covers the
 # United States and its territories only; anywhere else it returns nothing, and the map says so instead of failing.
@@ -1069,6 +1236,199 @@ load_census <- function(lon, lat, radius_m, crs_m, shape = NULL) {
   bg <- tryCatch(census_fetch(bb), error = function(e) { message("census: ", conditionMessage(e)); structure(list(), class = "lookup_failed") })
   if (inherits(bg, "lookup_failed")) return(prep_census(NULL, lon, lat, radius_m, crs_m, shape, failed = TRUE))
   prep_census(bg, lon, lat, radius_m, crs_m, shape)
+}
+# ---- Transit, flood zones, and commuting ----------------------------------------------------------------------------------------------------------------
+# Transit: the routes and stops mapped in OpenStreetMap, clipped to the map and projected to meters. Routes are merged by mode, so overlapping bus lines draw once.
+# lines counts the distinct route numbers or names, so the two directions of one route count once. Never NULL once downloaded.
+prep_transit <- function(res, lon, lat, radius_m, crs_m, shape = NULL) {
+  center_m <- st_transform(st_sfc(st_point(c(lon, lat)), crs = 4326), crs_m)
+  clip <- st_make_valid(if (is.null(shape)) st_buffer(center_m, radius_m) else shape)
+  km_by <- setNames(numeric(length(transit_modes)), transit_modes); n_lines <- setNames(integer(length(transit_modes)), transit_modes); n_stops <- n_lines
+  routes <- NULL; stops <- NULL
+  r <- res$routes
+  if (!is.null(r) && nrow(r) > 0) {
+    g <- suppressWarnings(st_make_valid(st_transform(st_geometry(r), crs_m)))
+    parts <- list()
+    for (m in transit_modes) {
+      i <- which(r$mode == m); if (length(i) == 0) next
+      inside <- lengths(suppressWarnings(st_intersects(g[i], clip))) > 0
+      u <- tryCatch(suppressWarnings(st_intersection(st_union(g[i]), clip)), error = function(e) NULL)
+      u <- if (is.null(u) || length(u) == 0) NULL else suppressWarnings(st_collection_extract(st_make_valid(u), "LINESTRING"))
+      if (is.null(u) || length(u) == 0 || all(st_is_empty(u))) next
+      u <- suppressWarnings(st_union(u))
+      km_by[[m]] <- sum(as.numeric(st_length(u))) / 1000; n_lines[[m]] <- length(unique(r$key[i][inside]))
+      parts[[length(parts) + 1]] <- st_sf(mode = factor(m, levels = transit_modes), geometry = u)
+    }
+    if (length(parts)) routes <- do.call(rbind, parts)
+  }
+  s <- res$stops
+  if (!is.null(s) && nrow(s) > 0) {
+    g <- suppressWarnings(st_transform(st_geometry(s), crs_m)); keep <- lengths(suppressWarnings(st_intersects(g, clip))) > 0
+    if (any(keep)) { stops <- st_sf(mode = s$mode[keep], geometry = g[keep]); n_stops <- as.integer(table(factor(stops$mode, levels = transit_modes))); names(n_stops) <- transit_modes }
+  }
+  list(routes = routes, stops = stops, km_by = km_by, n_lines = n_lines, n_stops = n_stops, has_transit = !is.null(routes) || !is.null(stops), area_km2 = as.numeric(st_area(clip)) / 1e6)
+}
+load_transit <- function(lon, lat, radius_m, crs_m, shape = NULL) {
+  prep_transit(fetch_roads(lon, lat, radius_m, crs_m, shape, detail = "transit"), lon, lat, radius_m, crs_m, shape)
+}
+
+# Flood zones for the Flood zones map. FEMA's National Flood Hazard Layer (the effective flood insurance rate maps) answers a free query by box with no key, one page of
+# up to 1,000 zones at a time. Covers the United States and its territories where FEMA has digitized the maps; anywhere else it returns nothing and the map says so.
+flood_url <- "https://hazards.fema.gov/arcgis/rest/services/public/NFHL/MapServer/28/query"
+flood_levels <- c("Moderate risk (0.2% a year)", "High risk (1% a year)", "Floodway", "Coastal high risk (waves)", "Not determined")
+flood_precedence <- c(3L, 4L, 2L, 1L, 5L)       # where zones overlap, the stronger one is kept
+# Which of the five classes a zone belongs to (NA for minimal hazard, which is left unshaded).
+flood_class <- function(zone, subty, sfha) {
+  z <- toupper(trimws(as.character(zone))); s <- toupper(as.character(subty)); f <- toupper(trimws(as.character(sfha)))
+  z[is.na(z)] <- ""; s[is.na(s)] <- ""; f[is.na(f)] <- ""
+  out <- rep(NA_integer_, length(z))
+  out[z == "D"] <- 5L
+  out[z == "X" & grepl("0\\.2 PCT|REDUCED FLOOD RISK", s)] <- 1L
+  out[f == "T" | z %in% c("A", "AE", "AH", "AO", "AR", "A99")] <- 2L
+  out[grepl("FLOODWAY", s)] <- 3L
+  out[z %in% c("V", "VE")] <- 4L
+  out
+}
+flood_fetch <- function(bb, radius_m, page = 1000, max_pages = 12) {
+  env <- paste(format(round(as.numeric(bb[c("xmin", "ymin", "xmax", "ymax")]), 5), nsmall = 5, trim = TRUE), collapse = ",")
+  tol <- format(max(2, radius_m / 2500) / 111320, scientific = FALSE)                  # zone edges are simplified to a few meters, which the map cannot show anyway
+  cols <- c("FLD_ZONE", "ZONE_SUBTY", "SFHA_TF"); out <- list(); offset <- 0; truncated <- FALSE
+  for (i in seq_len(max_pages)) {
+    resp <- request(flood_url) |>
+      req_url_query(where = "1=1", geometry = env, geometryType = "esriGeometryEnvelope", inSR = 4326, spatialRel = "esriSpatialRelIntersects", outFields = paste(cols, collapse = ","),
+                    returnGeometry = "true", outSR = 4326, maxAllowableOffset = tol, geometryPrecision = 6, resultOffset = offset, resultRecordCount = page, f = "geojson") |>
+      req_user_agent(user_agent) |> req_timeout(45) |> req_retry(max_tries = 2, is_transient = function(r) resp_status(r) %in% c(429, 500, 502, 503, 504)) |> req_perform()
+    txt <- resp_body_string(resp)
+    if (grepl("\"error\"", substr(txt, 1, 300), fixed = TRUE)) { if (i == 1) stop("FEMA's flood map service returned an error") else { truncated <- TRUE; break } }
+    x <- sf::read_sf(txt, quiet = TRUE); n <- nrow(x)
+    if (n > 0) { for (k in setdiff(cols, names(x))) x[[k]] <- NA_character_; out[[length(out) + 1]] <- x[, cols] }
+    if (n == 0 || !(grepl("\"exceededTransferLimit\"\\s*:\\s*true", txt) || n >= page)) break
+    offset <- offset + n; if (i == max_pages) truncated <- TRUE
+  }
+  if (length(out) == 0) return(NULL)
+  x <- do.call(rbind, out); attr(x, "truncated") <- truncated; x
+}
+flood_poly <- function(g) {
+  if (is.null(g) || length(g) == 0) return(NULL)
+  p <- suppressWarnings(st_collection_extract(st_make_valid(g), "POLYGON"))
+  if (length(p) == 0 || all(st_is_empty(p))) NULL else suppressWarnings(st_union(p))
+}
+# Clips the zones to the map, one shape per class with overlaps removed (the stronger class wins), and counts the area of each. hazard is every high-risk class together,
+# so streets inside it can be measured. Never NULL; has_flood says whether FEMA returned anything at all.
+prep_flood <- function(fz, lon, lat, radius_m, crs_m, shape = NULL, failed = FALSE) {
+  center_m <- st_transform(st_sfc(st_point(c(lon, lat)), crs = 4326), crs_m)
+  clip <- st_make_valid(if (is.null(shape)) st_buffer(center_m, radius_m) else shape)
+  area_km2 <- as.numeric(st_area(clip)) / 1e6
+  if (is.null(fz) || nrow(fz) == 0) return(list(has_flood = FALSE, failed = failed, area_km2 = area_km2))
+  col <- function(k) if (k %in% names(fz)) as.character(fz[[k]]) else rep(NA_character_, nrow(fz))
+  cls <- flood_class(col("FLD_ZONE"), col("ZONE_SUBTY"), col("SFHA_TF"))
+  g <- suppressWarnings(st_make_valid(st_transform(st_geometry(fz), crs_m)))
+  km2 <- setNames(numeric(length(flood_levels)), flood_levels); zones <- list(); taken <- NULL; hazard <- NULL
+  for (k in flood_precedence) {
+    i <- which(cls == k); if (length(i) == 0) next
+    u <- tryCatch(flood_poly(suppressWarnings(st_intersection(st_make_valid(st_union(g[i])), clip))), error = function(e) NULL)
+    if (!is.null(u) && !is.null(taken)) u <- tryCatch(flood_poly(suppressWarnings(st_difference(u, taken))), error = function(e) u)
+    if (is.null(u)) next
+    taken <- if (is.null(taken)) u else flood_poly(suppressWarnings(st_union(taken, u)))
+    if (k %in% 2:4) hazard <- if (is.null(hazard)) u else flood_poly(suppressWarnings(st_union(hazard, u)))
+    km2[[k]] <- as.numeric(st_area(u)) / 1e6
+    zones[[length(zones) + 1]] <- st_sf(cls = factor(flood_levels[k], levels = flood_levels), geometry = u)
+  }
+  list(has_flood = TRUE, failed = FALSE, zones = if (length(zones)) do.call(rbind, zones) else NULL, km2 = km2, hazard = hazard, n = nrow(fz),
+       truncated = isTRUE(attr(fz, "truncated")), area_km2 = area_km2)
+}
+load_flood <- function(lon, lat, radius_m, crs_m, shape = NULL) {
+  center_m <- st_transform(st_sfc(st_point(c(lon, lat)), crs = 4326), crs_m)
+  clip <- if (is.null(shape)) st_buffer(center_m, radius_m) else shape
+  bb <- st_bbox(st_transform(clip, 4326))
+  pad <- 0.0005; bb[c("xmin", "ymin")] <- bb[c("xmin", "ymin")] - pad; bb[c("xmax", "ymax")] <- bb[c("xmax", "ymax")] + pad
+  fz <- tryCatch(flood_fetch(bb, radius_m), error = function(e) { message("flood: ", conditionMessage(e)); structure(list(), class = "lookup_failed") })
+  if (inherits(fz, "lookup_failed")) return(prep_flood(NULL, lon, lat, radius_m, crs_m, shape, failed = TRUE))
+  prep_flood(fz, lon, lat, radius_m, crs_m, shape)
+}
+
+# Jobs and workers for the Commuting map. The Census Bureau's LODES tables count, for each 2020 census block, the jobs located there (workplace file) and the employed
+# residents who live there (residence file). They come as one compressed file per state, so a state is read once, added up by block group, and kept in the app's data
+# folder; a later place in the same state needs no download. U.S. only (Puerto Rico is not included).
+lodes_base <- "https://lehd.ces.census.gov/data/lodes/LODES8"
+lodes_states <- c("01" = "al", "02" = "ak", "04" = "az", "05" = "ar", "06" = "ca", "08" = "co", "09" = "ct", "10" = "de", "11" = "dc", "12" = "fl", "13" = "ga", "15" = "hi", "16" = "id",
+                  "17" = "il", "18" = "in", "19" = "ia", "20" = "ks", "21" = "ky", "22" = "la", "23" = "me", "24" = "md", "25" = "ma", "26" = "mi", "27" = "mn", "28" = "ms", "29" = "mo",
+                  "30" = "mt", "31" = "ne", "32" = "nv", "33" = "nh", "34" = "nj", "35" = "nm", "36" = "ny", "37" = "nc", "38" = "nd", "39" = "oh", "40" = "ok", "41" = "or", "42" = "pa",
+                  "44" = "ri", "45" = "sc", "46" = "sd", "47" = "tn", "48" = "tx", "49" = "ut", "50" = "vt", "51" = "va", "53" = "wa", "54" = "wv", "55" = "wi", "56" = "wy")
+lodes_url <- function(st, kind, year) sprintf("%s/%s/%s/%s_%s_S000_JT00_%d.csv.gz", lodes_base, st, kind, st, kind, as.integer(year))
+lodes_cache_dir <- function() { d <- file.path(data_dir(), "lodes_cache"); dir.create(d, showWarnings = FALSE, recursive = TRUE); d }
+lodes_env <- new.env(); lodes_env$years <- list()
+# The newest year with a workplace file for the state (a few states lack the latest years), or NA.
+lodes_year <- function(st, years = 2023:2015, head = function(u) request(u) |> req_method("HEAD") |> req_user_agent(user_agent) |> req_timeout(20) |> req_error(is_error = function(r) FALSE) |> req_perform()) {
+  if (!is.null(lodes_env$years[[st]])) return(lodes_env$years[[st]])
+  for (y in years) if (identical(resp_status(head(lodes_url(st, "wac", y))), 200L)) { lodes_env$years[[st]] <- y; return(y) }
+  NA_integer_
+}
+# Adds a file's jobs up by block group (the first 12 characters of the 15-character block code). Reads only the two columns it needs.
+lodes_read <- function(file, key) {
+  hdr <- names(utils::read.csv(gzfile(file), nrows = 1, check.names = FALSE))
+  if (!all(c(key, "C000") %in% hdr)) stop("the Census Bureau's file is not in the expected layout")
+  cc <- setNames(rep("NULL", length(hdr)), hdr); cc[[key]] <- "character"; cc[["C000"]] <- "numeric"
+  x <- utils::read.csv(gzfile(file), colClasses = cc, check.names = FALSE)
+  agg <- tapply(x$C000, substr(x[[key]], 1, 12), sum)
+  data.frame(bg = names(agg), n = as.numeric(agg), stringsAsFactors = FALSE)
+}
+lodes_get <- function(url) {
+  f <- tempfile(fileext = ".csv.gz")
+  request(url) |> req_user_agent(user_agent) |> req_timeout(300) |> req_perform(path = f)
+  f
+}
+# One state's jobs and resident workers by block group, or NULL when the Census Bureau has no data for it.
+lodes_state <- function(fips, reader = lodes_read, getter = lodes_get) {
+  st <- unname(lodes_states[fips]); if (is.na(st)) return(NULL)
+  yr <- lodes_year(st); if (is.na(yr)) return(NULL)
+  cache <- file.path(lodes_cache_dir(), sprintf("lodes_%s_%d.rds", st, yr))
+  if (file.exists(cache)) { hit <- tryCatch(readRDS(cache), error = function(e) NULL); if (!is.null(hit)) return(hit) }
+  f1 <- getter(lodes_url(st, "wac", yr)); on.exit(unlink(f1), add = TRUE); jobs <- reader(f1, "w_geocode")
+  f2 <- getter(lodes_url(st, "rac", yr)); on.exit(unlink(f2), add = TRUE); wk <- reader(f2, "h_geocode")
+  bg <- union(jobs$bg, wk$bg)
+  tab <- data.frame(bg = bg, jobs = jobs$n[match(bg, jobs$bg)], workers = wk$n[match(bg, wk$bg)], year = yr, stringsAsFactors = FALSE)
+  tab$jobs[is.na(tab$jobs)] <- 0; tab$workers[is.na(tab$workers)] <- 0
+  saveRDS(tab, cache); tab
+}
+# Fixed classes of jobs per employed resident, so two places can be compared. Block groups with under 50 jobs and workers together are too small to read.
+commute_scheme <- function() list(breaks = c(0.25, 0.75, 1.5, 4), min_total = 50,
+  labels = c("Under 0.25", "0.25 to 0.75", "0.75 to 1.5", "1.5 to 4", "4 or more", "Under 50 jobs and workers"))
+commute_class <- function(jobs, workers) {
+  sc <- commute_scheme(); ratio <- ifelse(workers > 0, jobs / workers, Inf)
+  ifelse(jobs + workers < sc$min_total, 6L, 1L + findInterval(ratio, sc$breaks))
+}
+prep_commute <- function(bg, tab, lon, lat, radius_m, crs_m, shape = NULL, failed = FALSE, unavailable = FALSE) {
+  center_m <- st_transform(st_sfc(st_point(c(lon, lat)), crs = 4326), crs_m)
+  clip <- st_make_valid(if (is.null(shape)) st_buffer(center_m, radius_m) else shape)
+  none <- list(has_commute = FALSE, failed = failed, unavailable = unavailable, area_km2 = as.numeric(st_area(clip)) / 1e6)
+  if (is.null(bg) || nrow(bg) == 0 || is.null(tab)) return(none)
+  i <- match(as.character(bg$GEOID), tab$bg)
+  g <- st_sf(jobs = tab$jobs[i], workers = tab$workers[i], geometry = st_make_valid(st_transform(st_geometry(bg), crs_m)))
+  g$jobs[is.na(g$jobs)] <- 0; g$workers[is.na(g$workers)] <- 0; g$full <- as.numeric(st_area(g)); g <- g[g$full > 0, ]
+  cells <- tryCatch(suppressWarnings(st_intersection(g, clip)), error = function(e) NULL)
+  if (is.null(cells) || nrow(cells) == 0) return(none)
+  cells <- suppressWarnings(st_collection_extract(cells, "POLYGON")); if (nrow(cells) == 0) return(none)
+  share <- pmin(as.numeric(st_area(cells)) / cells$full, 1)
+  list(has_commute = TRUE, failed = FALSE, unavailable = FALSE, cells = cells[, c("jobs", "workers")], jobs = sum(cells$jobs * share), workers = sum(cells$workers * share),
+       n_bg = nrow(cells), years = sort(unique(tab$year)), area_km2 = none$area_km2)
+}
+load_commute <- function(lon, lat, radius_m, crs_m, shape = NULL, lookup = lodes_state) {
+  center_m <- st_transform(st_sfc(st_point(c(lon, lat)), crs = 4326), crs_m)
+  clip <- if (is.null(shape)) st_buffer(center_m, radius_m) else shape
+  bb <- st_bbox(st_transform(clip, 4326))
+  pad <- 0.0005; bb[c("xmin", "ymin")] <- bb[c("xmin", "ymin")] - pad; bb[c("xmax", "ymax")] <- bb[c("xmax", "ymax")] + pad
+  bg <- tryCatch(census_fetch(bb), error = function(e) { message("commute: ", conditionMessage(e)); structure(list(), class = "lookup_failed") })
+  if (inherits(bg, "lookup_failed")) return(prep_commute(NULL, NULL, lon, lat, radius_m, crs_m, shape, failed = TRUE))
+  if (is.null(bg) || nrow(bg) == 0) return(prep_commute(NULL, NULL, lon, lat, radius_m, crs_m, shape))
+  tabs <- list()
+  for (f in unique(substr(as.character(bg$GEOID), 1, 2))) {
+    t <- tryCatch(lookup(f), error = function(e) { message("commute: ", conditionMessage(e)); structure(list(), class = "lookup_failed") })
+    if (inherits(t, "lookup_failed")) return(prep_commute(NULL, NULL, lon, lat, radius_m, crs_m, shape, failed = TRUE))
+    if (is.null(t)) return(prep_commute(NULL, NULL, lon, lat, radius_m, crs_m, shape, unavailable = TRUE))
+    tabs[[length(tabs) + 1]] <- t
+  }
+  prep_commute(bg, do.call(rbind, tabs), lon, lat, radius_m, crs_m, shape)
 }
 # Place one name per through route, beside its road, skipping names that do not fit or would crowd.
 label_mm <- 2.9   # street-name text size (ggplot mm, about 8 pt)
@@ -1154,9 +1514,10 @@ block_pieces <- function(lines) {
 }
 block_class <- function(len_m) { sc <- block_scheme(); cut(len_m, sc$breaks_m, labels = sc$labels, right = FALSE) }
 # The order of the picker, which fills two columns row by row, so each row is a pair: the roads (class, speed), the grid (direction, block length), how much street
-# and who it serves (density, bike and walk), the surroundings (lights, nature and water), and the people who live there (population).
+# and who it serves (density, bike and walk), the surroundings (lights, nature and water), the people who live there (population, housing), the places that serve them (parking, food), how they get around (transit), and the ground and jobs around them (flood zones, commuting).
 views <- c(hierarchy = "Road hierarchy", speed = "Speed limits", direction = "Direction", blocks = "Block length",
-           density = "Street density", active = "Bike & walk", lights = "Street lights", nature = "Nature & water", census = "Population", homes = "Housing")
+           density = "Street density", active = "Bike & walk", lights = "Street lights", nature = "Nature & water", census = "Population", homes = "Housing", parking = "Parking", food = "Food access",
+           transit = "Transit", stops = "Transit access", flood = "Flood zones", jobs = "Commuting")
 view_blurbs <- c(hierarchy = "Roads by role, from highways to local streets.",
                  speed = "Posted speed limits, where OpenStreetMap has them.",
                  direction = "Which way the streets run, with a compass rose.",
@@ -1166,7 +1527,13 @@ view_blurbs <- c(hierarchy = "Roads by role, from highways to local streets.",
                  lights = "Lit streets and mapped lamps, glowing against the night.",
                  nature = "Parks, woods, rivers, and lakes under the streets.",
                  census = "Residents per square kilometer from the 2020 Census, U.S. places.",
-                 homes = "Homes per square kilometer from the 2020 Census, U.S. places.")
+                 homes = "Homes per square kilometer from the 2020 Census, U.S. places.",
+                 parking = "Parking lots and garages mapped in OpenStreetMap, and their share of the map.",
+                 food = "Walking distance along the streets to the nearest place to eat or buy food.",
+                 transit = "Bus, tram, subway, and train routes and stops mapped in OpenStreetMap.",
+                 stops = "Walking distance along the streets to the nearest bus stop, tram stop, or station.",
+                 flood = "FEMA flood zones, from high risk to moderate risk, U.S. places.",
+                 jobs = "Jobs per employed resident from Census data, U.S. places.")
 get_view <- function(x) {
   x <- as.character(x %||% "hierarchy")[1]
   if (!is.na(x) && x %in% names(views)) x else "hierarchy"
@@ -1331,9 +1698,9 @@ net_tiles <- function(net) {
 center_of <- function(lon, lat, crs_m) st_transform(st_sfc(st_point(c(lon, lat)), crs = 4326), crs_m)
 
 # Everything a map type needs to know about the streets: the numbers for its subtitle, tiles, and legend.
-view_data <- function(view, lines, radius_m, center_m, shape = NULL, detail = "all", center_txt = NULL, units = "km", net = NULL, paths = NULL, fine = FALSE, lights = NULL, nature = NULL, census = NULL) {
+view_data <- function(view, lines, radius_m, center_m, shape = NULL, detail = "all", center_txt = NULL, units = "km", net = NULL, paths = NULL, fine = FALSE, lights = NULL, nature = NULL, census = NULL, places = NULL, flood = NULL, commute = NULL, transit = NULL) {
   old_u <- unit_env$u; unit_env$u <- as_unit(units); on.exit(unit_env$u <- old_u, add = TRUE)
-  vd <- view_data_core(view, lines, radius_m, center_m, shape, center_txt, paths, fine, lights, nature, census)
+  vd <- view_data_core(view, lines, radius_m, center_m, shape, center_txt, paths, fine, lights, nature, census, places, flood, commute, transit)
   vd$net_tiles <- net_tiles(net)
   if (identical(detail, "all")) return(vd)
   note <- if (identical(detail, "main")) "Local streets (residential and unclassified) are not included at this size, to keep the map fast."
@@ -1346,7 +1713,7 @@ view_data <- function(view, lines, radius_m, center_m, shape = NULL, detail = "a
   } else vd$subtitle <- paste(vd$subtitle, note)
   vd
 }
-view_data_core <- function(view, lines, radius_m, center_m, shape = NULL, center_txt = NULL, paths = NULL, fine = FALSE, lights = NULL, nature = NULL, census = NULL) {
+view_data_core <- function(view, lines, radius_m, center_m, shape = NULL, center_txt = NULL, paths = NULL, fine = FALSE, lights = NULL, nature = NULL, census = NULL, places = NULL, flood = NULL, commute = NULL, transit = NULL) {
   view <- get_view(view); r <- radius_txt(radius_m)
   where <- if (is.null(shape)) paste0("within ", r, " ", ulab(), " of ", center_txt %||% "the center") else "inside the city limits"   # used in subtitles and tiles
   edge <- if (is.null(shape)) "ring" else "boundary"
@@ -1468,6 +1835,122 @@ view_data_core <- function(view, lines, radius_m, center_m, shape = NULL, center
                    tile("s-local", paste0(short_pct, "%"), "Short blocks", paste0("of street length, in blocks under ", sc$short)))))
   }
 
+  if (view == "parking") {
+    ua <- if (identical(ulab(), "mi")) "mi²" else "km²"
+    area_km2 <- places$area_km2 %||% (if (is.null(shape)) pi * (radius_m / 1000)^2 else as.numeric(st_area(shape)) / 1e6)
+    lot_km2 <- places$lots_km2 %||% 0; pct <- 100 * lot_km2 / area_km2; has <- !is.null(places$lots)
+    pf <- function(p) if (p > 0 && p < 1) "less than 1%" else paste0(round(p), "%")
+    area_txt <- format(signif(lot_km2 / uf()^2, 2), big.mark = ",", scientific = FALSE, trim = TRUE)
+    return(list(view = view, scope = scope, noun = "with the parking lots and garages mapped in OpenStreetMap", lots_pct = pct, has_lots = has, area_km2 = area_km2,
+      subtitle = if (has) as.character(glue("Parking lots and garages cover {pf(pct)} of the map, about {area_txt} {ua}, as mapped in OpenStreetMap. Street-side parking is not included."))
+                 else "OpenStreetMap has no parking lots or garages mapped for this place, so none can be drawn.",
+      caption = paste0("parking is the lots and above-ground garages volunteers have mapped (amenity=parking); street-side spaces, underground garages, and anything unmapped are not shown",
+                       if (!has || pct < 0.5) "; very little is mapped here, so a mostly blank map does not mean there is no parking" else ""),
+      tiles = list(t_total, tile("s-through", pf(pct), "Parking", "share of the map covered"),
+                   tile("s-local", if (has) paste(area_txt, ua) else "None", "Parking area", "lots and garages mapped"))))
+  }
+
+  if (view == "food") {
+    sc <- walk_scheme(); lv <- sc$labels; n <- places$n_food %||% 0L
+    credit <- "places to eat or buy food are the cafes, restaurants, fast food places, bars, pubs, supermarkets, convenience stores, bakeries, and food shops volunteers have mapped in OpenStreetMap"
+    none <- function(msg) list(view = view, scope = scope, noun = "with no food places to measure from", pieces = NULL, levels = lv, has_food = FALSE, n_food = n, subtitle = msg,
+      caption = paste0(credit, "; none is available to measure from here"),
+      tiles = list(t_total, tile("s-through", "None", "Within a 5 minute walk", "nothing to measure from"), tile("s-local", format(n, big.mark = ","), "Food places mapped", "in OpenStreetMap")))
+    if (n == 0) return(none("OpenStreetMap has no cafes, restaurants, or food shops mapped for this place, so no walking distance can be drawn."))
+    pcs <- walk_dist(lines, places$food, max_m = sc$breaks_m[4])
+    if (is.null(pcs)) return(none("This map holds too many streets to measure walking distances. Try a smaller radius."))
+    pcs$cls <- cut(pcs$dist_m, c(-Inf, sc$breaks_m, Inf), labels = lv, right = TRUE)
+    km_by <- tapply(pcs$len_m / 1000, pcs$cls, sum); km_by[is.na(km_by)] <- 0; tot <- sum(km_by)
+    share <- function(i) round(100 * sum(km_by[seq_len(i)]) / tot)
+    return(list(view = view, scope = scope, noun = "colored by walking distance to a place to eat or buy food", pieces = pcs, food = places$food, levels = lv, km_by = km_by, has_food = TRUE, n_food = n,
+      subtitle = as.character(glue("{share(1)}% of the street length {where} is within a {sc$mins[1]} minute walk of a place to eat or buy food, and {share(3)}% is within {sc$mins[3]} minutes. ",
+                                   "OpenStreetMap holds {format(n, big.mark = ',')} such places here.")),
+      caption = paste0(credit, "; distances are walked along the streets as mapped, at about 80 meters a minute, from each place to the middle of each block; places and streets outside the map are not counted, so distances near the edge can be overstated"),
+      tiles = list(t_total, tile("s-through", paste0(share(1), "%"), paste0("Within ", sc$mins[1], " minutes"), "of street length, on foot"),
+                   tile("s-local", format(n, big.mark = ","), "Food places mapped", "cafes, restaurants, and food shops"))))
+  }
+
+  if (view == "transit") {
+    has <- isTRUE(transit$has_transit); zero <- setNames(integer(length(transit_modes)), transit_modes)
+    km_by <- transit$km_by %||% setNames(numeric(length(transit_modes)), transit_modes); n_l <- transit$n_lines %||% zero; n_s <- transit$n_stops %||% zero
+    tot_l <- sum(n_l); tot_s <- sum(n_s); fmt_n <- function(x) format(x, big.mark = ",", scientific = FALSE, trim = TRUE)
+    credit <- "routes and stops are what volunteers have mapped in OpenStreetMap (public transport routes, bus stops, and tram and rail stations)"
+    return(list(view = view, scope = scope, noun = "with the bus, tram, subway, and train routes mapped in OpenStreetMap", levels = transit_modes, km_by = km_by, n_lines = n_l, n_stops = n_s, has_transit = has,
+      subtitle = if (has) as.character(glue("OpenStreetMap holds {fmt_n(tot_l)} transit {if (tot_l == 1) 'line' else 'lines'} and {fmt_n(tot_s)} {if (tot_s == 1) 'stop or station' else 'stops and stations'} {where}, with {fmt_km(sum(km_by))} of route."))
+                 else "OpenStreetMap has no transit routes or stops mapped for this place, so none can be drawn.",
+      caption = paste0(credit, "; how often vehicles run is not shown, and a line is counted once however many directions or variants are mapped",
+                       if (!has || (tot_l == 0 && tot_s < 3)) "; very little is mapped here, so a mostly blank map does not mean there is no service" else ""),
+      tiles = list(t_total, tile("s-through", fmt_n(tot_l), "Transit lines", "distinct routes mapped"),
+                   tile("s-local", fmt_n(tot_s), "Stops and stations", "bus stops, tram stops, and stations"))))
+  }
+
+  if (view == "stops") {
+    sc <- walk_scheme(); lv <- sc$labels; st <- transit$stops; n <- if (is.null(st)) 0L else nrow(st)
+    credit <- "transit stops are the bus stops, tram stops, and stations volunteers have mapped in OpenStreetMap"
+    none <- function(msg) list(view = view, scope = scope, noun = "with no transit stops to measure from", pieces = NULL, levels = lv, has_stops = FALSE, n_stops = n, subtitle = msg,
+      caption = paste0(credit, "; none is available to measure from here"),
+      tiles = list(t_total, tile("s-through", "None", "Within a 5 minute walk", "nothing to measure from"), tile("s-local", format(n, big.mark = ","), "Stops mapped", "in OpenStreetMap")))
+    if (n == 0) return(none("OpenStreetMap has no bus stops, tram stops, or stations mapped for this place, so no walking distance can be drawn."))
+    pcs <- walk_dist(lines, st, max_m = sc$breaks_m[4])
+    if (is.null(pcs)) return(none("This map holds too many streets to measure walking distances. Try a smaller radius."))
+    pcs$cls <- cut(pcs$dist_m, c(-Inf, sc$breaks_m, Inf), labels = lv, right = TRUE)
+    km_by <- tapply(pcs$len_m / 1000, pcs$cls, sum); km_by[is.na(km_by)] <- 0; tot <- sum(km_by)
+    share <- function(i) round(100 * sum(km_by[seq_len(i)]) / tot)
+    return(list(view = view, scope = scope, noun = "colored by walking distance to a transit stop", pieces = pcs, stops = st, levels = lv, km_by = km_by, has_stops = TRUE, n_stops = n,
+      subtitle = as.character(glue("{share(1)}% of the street length {where} is within a {sc$mins[1]} minute walk of a bus stop, tram stop, or station, and {share(3)}% is within {sc$mins[3]} minutes. ",
+                                   "OpenStreetMap holds {format(n, big.mark = ',')} stops and stations here.")),
+      caption = paste0(credit, "; distances are walked along the streets as mapped, at about 80 meters a minute, from each stop to the middle of each block; it measures distance to a stop, not how often a vehicle comes; stops and streets outside the map are not counted, so distances near the edge can be overstated"),
+      tiles = list(t_total, tile("s-through", paste0(share(1), "%"), paste0("Within ", sc$mins[1], " minutes"), "of street length, on foot"),
+                   tile("s-local", format(n, big.mark = ","), "Stops mapped", "bus stops, tram stops, and stations"))))
+  }
+
+  if (view == "flood") {
+    lv <- flood_levels; pf <- function(p) if (p > 0 && p < 1) "less than 1%" else paste0(round(p), "%")
+    credit <- "flood zones are from FEMA's National Flood Hazard Layer, the effective flood insurance rate maps (Federal Emergency Management Agency)"
+    if (!isTRUE(flood$has_flood)) {
+      why <- if (isTRUE(flood$failed)) "FEMA's flood map service did not answer, so nothing is shaded. Try again in a moment."
+             else "FEMA has no digital flood map for this place, so there is nothing to shade. It covers the United States and its territories, and some counties are not yet digitized."
+      return(list(view = view, scope = scope, noun = "with no FEMA flood map available", zones = NULL, levels = lv, has_flood = FALSE, pct = setNames(numeric(length(lv)), lv), subtitle = why,
+        caption = paste0(credit, "; none is available here"),
+        tiles = list(t_total, tile("s-through", "None", "In a high-risk zone", "no flood map for this place"), tile("s-local", "None", "Street in high-risk zones", "no flood map for this place"))))
+    }
+    pct <- 100 * flood$km2 / flood$area_km2; hi <- sum(pct[2:4]); mod <- pct[1]; hz <- flood$hazard
+    risk_km <- if (is.null(hz)) 0 else tryCatch({ g <- suppressWarnings(st_intersection(st_geometry(lines), hz)); sum(as.numeric(st_length(g[st_is(g, c("LINESTRING", "MULTILINESTRING"))]))) / 1000 }, error = function(e) NA_real_)
+    risk_pct <- if (is.na(risk_km) || total_km <= 0) NA_real_ else 100 * risk_km / total_km
+    any_zone <- any(flood$km2 > 0)
+    return(list(view = view, scope = scope, noun = "shaded by FEMA flood zone", zones = flood$zones, levels = lv, has_flood = TRUE, pct = setNames(pct, lv), hi_pct = hi, risk_km = risk_km,
+      subtitle = if (!any_zone) "FEMA has a flood map for this place, and it marks no high-risk or moderate-risk zone inside the map: all of it is in minimal flood hazard."
+                 else as.character(glue("{pf(hi)} of the map is in a high-risk flood zone, which FEMA gives a 1% chance of flooding in any year, and {pf(mod)} more is in a moderate-risk zone.",
+                                        "{if (is.na(risk_km)) '' else paste0(' About ', fmt_km(risk_km), ' of street lies in a high-risk zone.')}")),
+      caption = paste0(credit, "; a high-risk zone has a 1% chance of flooding in any year (the 100-year flood) and a moderate-risk zone 0.2% (the 500-year flood); these are the zones used for flood insurance, ",
+                       "and they do not show every way a place can flood, such as heavy rain on paved ground; places outside the zones are in minimal hazard or may not be mapped yet",
+                       if (isTRUE(flood$truncated)) "; FEMA returned more zones than the app reads at one time, so the map is partial" else ""),
+      tiles = list(t_total, tile("s-through", if (any_zone) pf(hi) else "0%", "In a high-risk zone", "share of the map, 1% a year"),
+                   tile("s-local", if (is.na(risk_km)) "Unknown" else fmt_km(risk_km), "Street in high-risk zones", if (is.na(risk_pct)) "could not be measured" else paste0(pf(risk_pct), " of street length")))))
+  }
+
+  if (view == "jobs") {
+    sc <- commute_scheme(); lv <- sc$labels; fmt_n <- function(x) format(x, big.mark = ",", scientific = FALSE, trim = TRUE)
+    credit <- "jobs and employed residents are from LODES, the LEHD Origin-Destination Employment Statistics (U.S. Census Bureau)"
+    if (!isTRUE(commute$has_commute)) {
+      why <- if (isTRUE(commute$failed)) "The Census Bureau did not answer, so nothing is shaded. Try again in a moment."
+             else if (isTRUE(commute$unavailable)) "The Census Bureau has no jobs data for this state, so there is nothing to shade."
+             else "The Census Bureau publishes jobs for the United States (not Puerto Rico), so there is nothing to shade for this place."
+      return(list(view = view, scope = scope, noun = "with no jobs data available", cells = NULL, levels = lv, has_commute = FALSE, subtitle = why, caption = paste0(credit, "; none is available here"),
+        tiles = list(t_total, tile("s-through", "None", "Jobs", "no jobs data for this place"), tile("s-local", "None", "Employed residents", "no jobs data for this place"))))
+    }
+    cells <- commute$cells; cells$cls <- factor(lv[commute_class(cells$jobs, cells$workers)], levels = lv)
+    j <- commute$jobs; w <- commute$workers; sig <- function(x) fmt_n(if (x >= 1000) signif(x, 3) else round(x))
+    yr <- if (length(commute$years) == 1) as.character(commute$years) else paste0(min(commute$years), " to ", max(commute$years))
+    return(list(view = view, scope = scope, noun = "shaded by jobs per employed resident, from Census data", cells = cells, levels = lv, has_commute = TRUE, jobs = j, workers = w, years = yr,
+      subtitle = as.character(glue("About {sig(j)} jobs are located {where}, and about {sig(w)} employed people live there",
+                                   "{if (w > 0) paste0(', or ', format(round(j / w, 1), nsmall = 1), ' jobs for every employed resident') else ''}. Darker block groups have more jobs than workers; lighter ones are mostly homes.")),
+      caption = paste0(credit, ", ", yr, "; each of the ", commute$n_bg, " block groups is shaded by its jobs per employed resident, and the totals count the share of each block group inside the map, so they are estimates; ",
+                       "it shows where homes and jobs are, which is why people commute, not who travels where; the Census Bureau adds noise to protect privacy, so small block groups are unreliable and are left gray"),
+      tiles = list(t_total, tile("s-through", paste0("about ", sig(j)), "Jobs", paste0("located inside the map, ", yr)),
+                   tile("s-local", paste0("about ", sig(w)), "Employed residents", "who live inside the map, wherever they work"))))
+  }
+
   if (view %in% c("census", "homes")) {
     hu <- identical(view, "homes"); m <- if (hu) "hu" else "pop"
     sc <- census_scheme(measure = m); lv <- sc$labels; fmt_n <- function(x) format(x, big.mark = ",", scientific = FALSE, trim = TRUE)
@@ -1579,7 +2062,7 @@ map_furniture <- function(center_m, radius_m, pal) {
        annotate("polygon", x = c(ax, ax + hw, ax, ax - hw), y = c(ay + 0.16 * R, ay, ay + 0.055 * R, ay), fill = pal$ink, color = pal$ink, linewidth = 0.2),
        annotate("text", x = ax, y = ay + 0.185 * R, label = "N", hjust = 0.5, vjust = 0, size = label_mm * 1.05, color = pal$ink, family = body_font))
 }
-make_map <- function(lines, place, lon, lat, radius_m, crs_m, label_roads = TRUE, style = "classic", view = "hierarchy", show_local = TRUE, shape = NULL, inside = NULL, detail = "all", center_txt = NULL, units = "km", paths = NULL, note = NULL, relief = FALSE, lights = NULL, nature = NULL, census = NULL) {
+make_map <- function(lines, place, lon, lat, radius_m, crs_m, label_roads = TRUE, style = "classic", view = "hierarchy", show_local = TRUE, shape = NULL, inside = NULL, detail = "all", center_txt = NULL, units = "km", paths = NULL, note = NULL, relief = FALSE, lights = NULL, nature = NULL, census = NULL, places = NULL, flood = NULL, commute = NULL, transit = NULL) {
   old_u <- unit_env$u; unit_env$u <- as_unit(units); on.exit(unit_env$u <- old_u, add = TRUE)
   pal <- get_style(style); view <- get_view(view)
   if (view == "lights") pal <- night_palette(pal, style)
@@ -1587,7 +2070,7 @@ make_map <- function(lines, place, lon, lat, radius_m, crs_m, label_roads = TRUE
   circle <- if (is.null(shape)) st_buffer(center_m, radius_m) else shape
   # Relief: the street-density hexagons are raised into spikes that stand up from the same flat map.
   rel <- identical(view, "density") && isTRUE(relief)
-  vd <- view_data(view, lines, radius_m, center_m, shape, detail, center_txt, unit_env$u, paths = paths, fine = rel, lights = lights, nature = nature, census = census)
+  vd <- view_data(view, lines, radius_m, center_m, shape, detail, center_txt, unit_env$u, paths = paths, fine = rel, lights = lights, nature = nature, census = census, places = places, flood = flood, commute = commute, transit = transit)
   hide_local <- view == "hierarchy" && !isTRUE(show_local)   # only the drawing changes; the numbers and legend totals still count every street
   drawn <- if (hide_local) filter(lines, role != roles$role[5]) else lines
   legend_theme <- theme(legend.position = "bottom", legend.text = element_text(size = 11, color = pal$muted, margin = margin(l = 3, r = 6)),
@@ -1731,6 +2214,127 @@ make_map <- function(lines, place, lon, lat, radius_m, crs_m, label_roads = TRUE
       geom_sf(data = keys, aes(fill = cls), alpha = 0, color = NA, show.legend = TRUE) +
       scale_fill_manual(values = setNames(c(nt$water, nt$wood, nt$park), lv), labels = leg, limits = if (length(present) > 0) present else lv, name = NULL, drop = FALSE) +
       guides(fill = guide_legend(nrow = 1, override.aes = list(colour = pal$ring, linewidth = 0.25, alpha = 1))) + frame
+  } else if (view == "parking") {
+    rl <- roles$role; lw <- roles$lw
+    street_layers <- lapply(seq_along(rl), function(i) {
+      d <- filter(lines, role == rl[i]); if (nrow(d) == 0) return(NULL)
+      geom_sf(data = d, color = pal$ink, alpha = 0.42, linewidth = lw[i] * 0.32, lineend = "round")
+    })
+    pk_lab <- if (isTRUE(vd$has_lots)) paste0("Parking lots and garages  ·  ", if (vd$lots_pct < 1) "<1" else round(vd$lots_pct), "%") else "Parking lots and garages  ·  none mapped"
+    lot_layer <- if (isTRUE(vd$has_lots)) geom_sf(data = st_sf(cls = factor(pk_lab, levels = pk_lab), geometry = st_sfc(places$lots[[1]], crs = st_crs(circle))), aes(fill = cls), color = pal$plate, linewidth = 0.2) else NULL
+    cxy <- as.numeric(st_coordinates(center_m))
+    keys <- st_sf(cls = factor(pk_lab, levels = pk_lab), geometry = st_sfc(st_polygon(list(cbind(cxy[1] + c(0, 1, 1, 0, 0), cxy[2] + c(0, 0, 1, 1, 0)))), crs = st_crs(center_m)))
+    map_plot <- base + lot_layer + rev(street_layers) +
+      geom_sf(data = keys, aes(fill = cls), alpha = 0, color = NA, show.legend = TRUE) +
+      scale_fill_manual(values = setNames(pal$dens[5], pk_lab), limits = pk_lab, name = NULL, drop = FALSE) +
+      guides(fill = guide_legend(nrow = 1, override.aes = list(colour = pal$ring, linewidth = 0.25, alpha = 1))) + frame
+  } else if (view == "food") {
+    rl <- roles$role; lw <- roles$lw
+    if (!isTRUE(vd$has_food)) {
+      street_layers <- lapply(seq_along(rl), function(i) {
+        d <- filter(lines, role == rl[i]); if (nrow(d) == 0) return(NULL)
+        geom_sf(data = d, color = pal$ink, alpha = 0.42, linewidth = lw[i] * 0.32, lineend = "round")
+      })
+      map_plot <- base + rev(street_layers) + frame
+    } else {
+      lv <- vd$levels; tot <- sum(vd$km_by); food_key <- guide_legend(ncol = 2, byrow = TRUE, title.position = "top", title.hjust = 0.5)
+      cols <- setNames(c(pal$dens[6], pal$dens[5], pal$dens[4], pal$dens[2], pal$cols[5]), lv); lws <- setNames(c(1.0, 0.85, 0.7, 0.6, 0.45), lv)
+      d <- vd$pieces; d <- d[order(d$cls, decreasing = TRUE), ]                                       # far streets first, so the near ones sit on top
+      present <- lv[vd$km_by[lv] > 0]
+      leg <- setNames(glue("{lv}  ·  {round(100 * vd$km_by[lv] / tot)}%"), lv)
+      map_plot <- base + geom_sf(data = d, aes(color = cls, linewidth = cls), lineend = "round") +
+        geom_sf(data = vd$food, shape = 21, fill = pal$plate, color = pal$ink, size = 1.5, stroke = 0.5) +
+        scale_color_manual(values = cols, labels = leg, name = "Walk to the nearest food place", limits = present, drop = FALSE) +
+        scale_linewidth_manual(values = lws, labels = leg, name = "Walk to the nearest food place", limits = present, drop = FALSE) +
+        guides(color = food_key, linewidth = food_key) + frame +
+        theme(legend.title = element_text(size = 11, color = pal$muted, margin = margin(0, 0, 6, 0)))
+    }
+  } else if (view == "transit") {
+    rl <- roles$role; lw <- roles$lw
+    street_layers <- lapply(seq_along(rl), function(i) {
+      d <- filter(lines, role == rl[i]); if (nrow(d) == 0) return(NULL)
+      geom_sf(data = d, color = pal$ink, alpha = 0.3, linewidth = lw[i] * 0.3, lineend = "round")
+    })
+    lv <- vd$levels; cols <- setNames(pal$speed[c(4, 2, 1, 5)], lv); lws <- setNames(c(0.6, 1.0, 1.3, 1.3), lv)
+    present <- lv[vd$km_by[lv] > 0]
+    n_l <- vd$n_lines[lv]
+    leg <- setNames(glue("{lv}  ·  {n_l} {ifelse(n_l == 1, 'line', 'lines')}  ·  {round(uv(vd$km_by[lv]))} {ulab()}"), lv)
+    r <- transit$routes; stp <- transit$stops
+    route_layers <- if (!is.null(r) && nrow(r) > 0) lapply(lv, function(m) {
+      d <- r[r$mode == m, ]; if (nrow(d) == 0) return(NULL)
+      list(geom_sf(data = d, color = pal$plate, linewidth = lws[[m]] + 0.7, lineend = "round"), geom_sf(data = d, aes(color = mode, linewidth = mode), lineend = "round"))
+    }) else NULL
+    stop_layers <- if (!is.null(stp) && nrow(stp) > 0) list(
+      geom_sf(data = stp[stp$mode == lv[1], ], shape = 21, fill = pal$plate, color = pal$ink, size = 0.8, stroke = 0.25),
+      geom_sf(data = stp[stp$mode != lv[1], ], shape = 21, fill = pal$plate, color = pal$ink, size = 1.9, stroke = 0.5)) else NULL
+    transit_key <- guide_legend(nrow = 2, byrow = TRUE)
+    map_plot <- base + rev(street_layers) + route_layers + stop_layers +
+      scale_color_manual(values = cols, labels = leg, name = NULL, limits = if (length(present)) present else lv, drop = FALSE) +
+      scale_linewidth_manual(values = lws, labels = leg, name = NULL, limits = if (length(present)) present else lv, drop = FALSE) +
+      guides(color = transit_key, linewidth = transit_key) + frame
+  } else if (view == "stops") {
+    rl <- roles$role; lw <- roles$lw
+    if (!isTRUE(vd$has_stops)) {
+      street_layers <- lapply(seq_along(rl), function(i) {
+        d <- filter(lines, role == rl[i]); if (nrow(d) == 0) return(NULL)
+        geom_sf(data = d, color = pal$ink, alpha = 0.42, linewidth = lw[i] * 0.32, lineend = "round")
+      })
+      map_plot <- base + rev(street_layers) + frame
+    } else {
+      lv <- vd$levels; tot <- sum(vd$km_by); stop_key <- guide_legend(ncol = 2, byrow = TRUE, title.position = "top", title.hjust = 0.5)
+      cols <- setNames(c(pal$dens[6], pal$dens[5], pal$dens[4], pal$dens[2], pal$cols[5]), lv); lws <- setNames(c(1.0, 0.85, 0.7, 0.6, 0.45), lv)
+      d <- vd$pieces; d <- d[order(d$cls, decreasing = TRUE), ]                                       # far streets first, so the near ones sit on top
+      present <- lv[vd$km_by[lv] > 0]
+      leg <- setNames(glue("{lv}  ·  {round(100 * vd$km_by[lv] / tot)}%"), lv)
+      map_plot <- base + geom_sf(data = d, aes(color = cls, linewidth = cls), lineend = "round") +
+        geom_sf(data = vd$stops, shape = 21, fill = pal$plate, color = pal$ink, size = 1.5, stroke = 0.5) +
+        scale_color_manual(values = cols, labels = leg, name = "Walk to the nearest transit stop", limits = present, drop = FALSE) +
+        scale_linewidth_manual(values = lws, labels = leg, name = "Walk to the nearest transit stop", limits = present, drop = FALSE) +
+        guides(color = stop_key, linewidth = stop_key) + frame +
+        theme(legend.title = element_text(size = 11, color = pal$muted, margin = margin(0, 0, 6, 0)))
+    }
+  } else if (view == "flood") {
+    rl <- roles$role; lw <- roles$lw
+    street_layers <- lapply(seq_along(rl), function(i) {
+      d <- filter(lines, role == rl[i]); if (nrow(d) == 0) return(NULL)
+      geom_sf(data = d, color = pal$ink, alpha = 0.42, linewidth = lw[i] * 0.32, lineend = "round")
+    })
+    if (!isTRUE(vd$has_flood)) {
+      map_plot <- base + rev(street_layers) + frame
+    } else {
+      lv <- vd$levels; present <- lv[vd$pct > 0]; if (length(present) == 0) present <- lv[2]
+      leg <- setNames(paste0(lv, "  ·  ", ifelse(vd$pct > 0 & vd$pct < 1, "<1", round(vd$pct)), "%"), lv)
+      fills <- setNames(c(pal$dens[2], pal$dens[4], pal$dens[5], pal$dens[6], mix_color(pal$muted, pal$plate, 0.5)), lv)
+      cxy <- as.numeric(st_coordinates(center_m))
+      keys <- st_sf(cls = factor(lv, levels = lv), geometry = st_sfc(rep(list(st_polygon(list(cbind(cxy[1] + c(0, 1, 1, 0, 0), cxy[2] + c(0, 0, 1, 1, 0))))), length(lv)), crs = st_crs(center_m)))
+      zone_layer <- if (!is.null(vd$zones)) geom_sf(data = vd$zones, aes(fill = cls), color = NA) else NULL
+      map_plot <- base + zone_layer + rev(street_layers) +
+        geom_sf(data = keys, aes(fill = cls), alpha = 0, color = NA, show.legend = TRUE) +
+        scale_fill_manual(values = fills, labels = leg, limits = present, name = NULL, drop = FALSE) +
+        guides(fill = guide_legend(nrow = 2, byrow = TRUE, override.aes = list(colour = pal$ring, linewidth = 0.25, alpha = 1))) + frame
+    }
+  } else if (view == "jobs") {
+    rl <- roles$role; lw <- roles$lw
+    street_layers <- lapply(seq_along(rl), function(i) {
+      d <- filter(lines, role == rl[i]); if (nrow(d) == 0) return(NULL)
+      geom_sf(data = d, color = pal$ink, alpha = 0.42, linewidth = lw[i] * 0.32, lineend = "round")
+    })
+    if (!isTRUE(vd$has_commute)) {
+      map_plot <- base + rev(street_layers) + frame
+    } else {
+      lv <- vd$levels
+      fills <- setNames(c(pal$dens[2:6], mix_color(pal$ring, pal$plate, 0.45)), lv)
+      cxy <- as.numeric(st_coordinates(center_m))
+      keys <- st_sf(cls = factor(lv, levels = lv), geometry = st_sfc(rep(list(st_polygon(list(cbind(cxy[1] + c(0, 1, 1, 0, 0), cxy[2] + c(0, 0, 1, 1, 0))))), length(lv)), crs = st_crs(center_m)))
+      map_plot <- base + geom_sf(data = vd$cells, aes(fill = cls), color = pal$plate, linewidth = 0.3) + rev(street_layers) +
+        geom_sf(data = keys, aes(fill = cls), alpha = 0, color = NA, show.legend = TRUE) +
+        scale_fill_manual(values = fills, limits = lv, name = "Jobs per employed resident", drop = FALSE) +
+        guides(fill = guide_legend(nrow = 2, byrow = TRUE, title.position = "top", title.hjust = 0.5,
+                                   override.aes = list(colour = pal$ring, linewidth = 0.25, alpha = 1))) + frame +
+        theme(legend.key.width = unit(0.9, "cm"), legend.key.height = unit(0.5, "cm"), legend.key.spacing.x = unit(10, "pt"),
+              legend.margin = margin(18, 0, 10, 0), legend.title = element_text(size = 11, color = pal$muted, margin = margin(0, 0, 6, 0)),
+              legend.text = element_text(size = 10.5, color = pal$muted, margin = margin(l = 4)))
+    }
   } else if (view %in% c("census", "homes")) {
     rl <- roles$role; lw <- roles$lw
     street_layers <- lapply(seq_along(rl), function(i) {
@@ -2569,7 +3173,20 @@ help_page <- function() {
               tags$li(tags$strong("Street lights."), " Lit streets and mapped lamps glowing against the night."),
               tags$li(tags$strong("Nature & water."), " Parks, woods, rivers, lakes, and the sea under the streets."),
               tags$li(tags$strong("Population."), " Residents per square kilometer from the 2020 Census, shaded by block group under the streets. It covers the United States and its territories only."),
-              tags$li(tags$strong("Housing."), " Homes per square kilometer from the 2020 Census, shaded the same way."))),
+              tags$li(tags$strong("Housing."), " Homes per square kilometer from the 2020 Census, shaded the same way."),
+              tags$li(tags$strong("Parking."), " The parking lots and garages mapped in OpenStreetMap, with their share of the map."),
+              tags$li(tags$strong("Transit."), " Bus, tram, subway, and train routes and their stops, as mapped in OpenStreetMap."),
+              tags$li(tags$strong("Transit access."), " Each street colored by the walk to the nearest bus stop, tram stop, or station."),
+              tags$li(tags$strong("Flood zones."), " U.S. places. FEMA's flood zones, from moderate risk to high risk."),
+              tags$li(tags$strong("Commuting."), " U.S. places. Each block group shaded by jobs per employed resident."),
+              tags$li(tags$strong("Food access."), " Each street colored by the walk along the streets to the nearest cafe, restaurant, or food shop mapped in OpenStreetMap."))),
+          help_section("Where do the Flood zones and Commuting maps get their numbers?",
+            p("Flood zones come from the Federal Emergency Management Agency's National Flood Hazard Layer, the effective flood insurance rate maps, asked for the zones around your map when you choose Flood zones. A high-risk zone has a 1% chance of flooding in any year and a moderate-risk zone 0.2%. These are the zones used for flood insurance, and they do not show every way a place can flood, such as heavy rain on paved ground. Where FEMA has not digitized its maps, or outside the United States, the map says there is nothing to shade."),
+            p("Commuting comes from LODES, the Census Bureau's jobs data: the jobs located in each census block and the employed people who live there, added up by block group, for the newest year the Census Bureau has for the state. The first time you choose it for a state, the app downloads that state's files, which can take a minute, and keeps the result. The map shows where homes and jobs are, which is why people commute, and not who travels where. The Census Bureau adds noise to protect privacy, so small block groups are unreliable and are left gray.")),
+          help_section("How do the Transit maps work?",
+            p("Transit draws the bus, tram, light rail, subway, and train routes and the stops and stations that volunteers have mapped in OpenStreetMap, and counts each line once however many directions are mapped. It does not show how often vehicles run, so a busy line and a rare one look alike. Transit access measures the walk along the streets from each block to the nearest stop, at about 80 meters a minute, the same way Food access does. How complete the map is depends on how well volunteers have mapped transit in that place.")),
+          help_section("How does Food access measure the walk?",
+            p("It cuts the streets into blocks between junctions and finds the shortest walk along them from each block to the nearest place to eat or buy food, at about 80 meters a minute, so 400 meters is about five minutes. It counts cafes, restaurants, fast food places, bars, pubs, supermarkets, convenience stores, bakeries, and other food shops that volunteers have mapped, so a place with little mapped looks farther from food than it is. Streets and food places outside the map are not counted, so blocks near the edge can look farther away than they are. Both Parking and Food access ask OpenStreetMap for one more download when chosen, and send only the map's bounding box.")),
           help_section("Where do the Population and Housing maps get their numbers?",
             p("From the 2020 Census, through the U.S. Census Bureau's TIGERweb service, which is asked for the block groups around your map when you choose Population or Housing. A block group holds roughly 600 to 3,000 people, and each one is shaded evenly, so the map shows how a place is laid out and not exactly where each person lives. Housing counts every housing unit, occupied or vacant. The total counts the share of every block group that falls inside the map, so it is an estimate. For a place outside the United States, the map says that no Census data is available.")),
           help_section("What are the three looks?",
@@ -2623,6 +3240,8 @@ help_page <- function() {
           tags$ul(class = "credit-list",
             tags$li(tags$strong("Current maps and ancient city streets. "), "Map data © ", ext("https://www.openstreetmap.org/copyright", "OpenStreetMap contributors"), " (ODbL). Places are found with Photon, and U.S. addresses with the U.S. Census Bureau geocoder."),
             tags$li(tags$strong("Population and Housing. "), "Residents and housing units by block group from the 2020 Census, U.S. Census Bureau, through its TIGERweb service. Public data of the U.S. government."),
+            tags$li(tags$strong("Flood zones. "), "FEMA National Flood Hazard Layer, Federal Emergency Management Agency. Public data of the U.S. government."),
+            tags$li(tags$strong("Commuting. "), "LEHD Origin-Destination Employment Statistics (LODES8), U.S. Census Bureau. Public data of the U.S. government."),
             tags$li(tags$strong("Roman roads. "), ext("https://itiner-e.org", "Itiner-e"), " (CC BY 4.0). Travel times from Tristan Hotham, ", tags$em("By Road and by Sea"), " (CC BY 4.0). Simplified for display."),
             tags$li(tags$strong("Egyptian desert routes. "), "Manière, Crépy and Redon (2020), Desert Networks project, CNRS, ", ext("https://doi.org/10.5281/zenodo.4291876", "doi:10.5281/zenodo.4291876"), " (CC BY 4.0). Simplified for display."),
             tags$li(tags$strong("Icons. "), "The two icons on Home are from the Noto Emoji set by Google (Apache 2.0), found through ", ext("https://iconify.design", "Iconify"), "."),
@@ -3400,7 +4019,11 @@ compare_build <- function(g, query_b, view = "hierarchy", style = "classic", uni
     lgt <- if (identical(get_view(view), "lights")) load_lights(lon, lat, radius_m, crs_m) else NULL
     nat <- if (identical(get_view(view), "nature")) load_nature(lon, lat, radius_m, crs_m) else NULL
     cen <- if (get_view(view) %in% c("census", "homes")) load_census(lon, lat, radius_m, crs_m) else NULL
-    pl <- make_map(lines, place, lon, lat, radius_m, crs_m, label_roads = label_roads, style = style, view = view, show_local = show_local, detail = detail, center_txt = center_txt, units = units, paths = pth, lights = lgt, nature = nat, census = cen)
+    plc <- if (get_view(view) %in% c("parking", "food")) load_places(lon, lat, radius_m, crs_m) else NULL
+    fld <- if (identical(get_view(view), "flood")) load_flood(lon, lat, radius_m, crs_m) else NULL
+    com <- if (identical(get_view(view), "jobs")) load_commute(lon, lat, radius_m, crs_m) else NULL
+    trn <- if (get_view(view) %in% c("transit", "stops")) load_transit(lon, lat, radius_m, crs_m) else NULL
+    pl <- make_map(lines, place, lon, lat, radius_m, crs_m, label_roads = label_roads, style = style, view = view, show_local = show_local, detail = detail, center_txt = center_txt, units = units, paths = pth, lights = lgt, nature = nat, census = cen, places = plc, flood = fld, commute = com, transit = trn)
     center_m <- center_of(lon, lat, crs_m); clip <- st_buffer(center_m, radius_m * 0.988)
     net <- network_stats(lines, segments_of(lines), clip, as.numeric(st_area(clip)) / 1e6, radius_m * 0.03)
     vh <- view_data("hierarchy", lines, radius_m, center_m, NULL, detail, NULL, units); vdir <- view_data("direction", lines, radius_m, center_m, NULL, detail, NULL, units)
@@ -3966,18 +4589,67 @@ server <- function(input, output, session) {
     census_cache$value
   })
   active_census <- function() if (get_view(input$view) %in% c("census", "homes")) census_data() else NULL
+  # Parking and Food access share one download of parking lots and food places, made only when either map type is chosen and kept for the place on screen.
+  places_cache <- new.env(); places_cache$key <- NULL; places_cache$value <- NULL
+  places_data <- reactive({
+    g <- geo(); req(get_view(input$view) %in% c("parking", "food"))
+    key <- paste(g$lon, g$lat, g$radius_m, if (is.null(g$shape)) "circle" else round(as.numeric(st_area(g$shape))))
+    if (!identical(key, places_cache$key)) {
+      val <- withProgress(message = "Loading parking and food places", value = 0.5, load_places(g$lon, g$lat, g$radius_m, g$crs_m, g$shape))
+      places_cache$key <- key; places_cache$value <- val
+    }
+    places_cache$value
+  })
+  active_places <- function() if (get_view(input$view) %in% c("parking", "food")) places_data() else NULL
+  # Transit and Transit access share one download of routes and stops. Flood zones and Commuting each ask one free federal service, only when chosen. A failed
+  # federal request is not kept, so choosing the map again tries again.
+  transit_cache <- new.env(); transit_cache$key <- NULL; transit_cache$value <- NULL
+  transit_data <- reactive({
+    g <- geo(); req(get_view(input$view) %in% c("transit", "stops"))
+    key <- paste(g$lon, g$lat, g$radius_m, if (is.null(g$shape)) "circle" else round(as.numeric(st_area(g$shape))))
+    if (!identical(key, transit_cache$key)) {
+      val <- withProgress(message = "Loading transit routes and stops", value = 0.5, load_transit(g$lon, g$lat, g$radius_m, g$crs_m, g$shape))
+      transit_cache$key <- key; transit_cache$value <- val
+    }
+    transit_cache$value
+  })
+  active_transit <- function() if (get_view(input$view) %in% c("transit", "stops")) transit_data() else NULL
+  flood_cache <- new.env(); flood_cache$key <- NULL; flood_cache$value <- NULL
+  flood_data <- reactive({
+    g <- geo(); req(identical(get_view(input$view), "flood"))
+    key <- paste(g$lon, g$lat, g$radius_m, if (is.null(g$shape)) "circle" else round(as.numeric(st_area(g$shape))))
+    if (!identical(key, flood_cache$key)) {
+      val <- withProgress(message = "Loading FEMA flood zones", value = 0.5, load_flood(g$lon, g$lat, g$radius_m, g$crs_m, g$shape))
+      if (isTRUE(val$failed)) return(val)
+      flood_cache$key <- key; flood_cache$value <- val
+    }
+    flood_cache$value
+  })
+  active_flood <- function() if (identical(get_view(input$view), "flood")) flood_data() else NULL
+  commute_cache <- new.env(); commute_cache$key <- NULL; commute_cache$value <- NULL
+  commute_data <- reactive({
+    g <- geo(); req(identical(get_view(input$view), "jobs"))
+    key <- paste(g$lon, g$lat, g$radius_m, if (is.null(g$shape)) "circle" else round(as.numeric(st_area(g$shape))))
+    if (!identical(key, commute_cache$key)) {
+      val <- withProgress(message = "Loading Census jobs data (the first time for a state can take a minute)", value = 0.5, load_commute(g$lon, g$lat, g$radius_m, g$crs_m, g$shape))
+      if (isTRUE(val$failed)) return(val)
+      commute_cache$key <- key; commute_cache$value <- val
+    }
+    commute_cache$value
+  })
+  active_commute <- function() if (identical(get_view(input$view), "jobs")) commute_data() else NULL
   build_for <- function(style) {
-    g <- geo(); pth <- active_paths(); lgt <- active_lights(); nat <- active_nature(); cen <- active_census()
+    g <- geo(); pth <- active_paths(); lgt <- active_lights(); nat <- active_nature(); cen <- active_census(); plc <- active_places(); fld <- active_flood(); com <- active_commute(); trn <- active_transit()
     make_map(g$lines, g$place, g$lon, g$lat, g$radius_m, g$crs_m, label_roads = isTRUE(input$labels), style = style, view = input$view, units = as_unit(input$units),
              show_local = isTRUE(input$locals), shape = g$shape, inside = g$inside, detail = g$detail, center_txt = g$center_txt, paths = pth,
-             relief = isTRUE(input$relief), lights = lgt, nature = nat, census = cen)
+             relief = isTRUE(input$relief), lights = lgt, nature = nat, census = cen, places = plc, flood = fld, commute = com, transit = trn)
   }
   built <- reactive(build_for(sid()))
   dl_style <- reactive(style_key(input$style, input$dl_cvd %||% "standard"))      # the file's own color vision, Standard unless the person changes it
   # Numbers for the tiles and the alt text; recomputed when the map type changes, never re-downloaded.
   vdata <- reactive({
     g <- geo()
-    view_data(input$view, g$lines, g$radius_m, center_of(g$lon, g$lat, g$crs_m), g$shape, g$detail, g$center_txt, as_unit(input$units), g$net, paths = active_paths(), fine = isTRUE(input$relief) && identical(input$view, "density"), lights = active_lights(), nature = active_nature(), census = active_census())
+    view_data(input$view, g$lines, g$radius_m, center_of(g$lon, g$lat, g$crs_m), g$shape, g$detail, g$center_txt, as_unit(input$units), g$net, paths = active_paths(), fine = isTRUE(input$relief) && identical(input$view, "density"), lights = active_lights(), nature = active_nature(), census = active_census(), places = active_places(), flood = active_flood(), commute = active_commute(), transit = active_transit())
   })
 
   output$has_map <- renderText(if (tryCatch({ geo(); TRUE }, error = function(e) FALSE)) "yes" else "no")   # drives the Download section

@@ -48,3 +48,9 @@ The Ancient cities tab shows a published population estimate for the sites liste
 ## Census population data
 
 The Population and Housing maps on the Current maps tab are not built from a file in this folder. When one of them is chosen, the app asks the U.S. Census Bureau's TIGERweb service for the 2020 Census block groups around the map (residents, housing units and land area) and sends only the map's bounding box. The data covers the United States and its territories. Source: U.S. Census Bureau, 2020 Census, via the TIGERweb Census2020 Tracts_Blocks service. U.S. government data, in the public domain.
+
+## Flood zones and jobs data
+
+The Flood zones and Commuting maps are not built from files in this folder. Flood zones asks FEMA's National Flood Hazard Layer (the effective flood insurance rate maps, layer 28 of the public NFHL map service) for the zones in the map's bounding box; FEMA publishes it as public U.S. government data. Commuting reads the U.S. Census Bureau's LODES8 workplace and residence files (all jobs, JT00, total segment S000) for the state, adds them up by 2020 block group, and keeps the result in the app's data folder (`lodes_cache`) so the next place in the state needs no download; the newest year the Census Bureau has for the state is used (2023 for most states). The Census Bureau adds noise to protect privacy, so small block groups are unreliable.
+
+The federal National Transportation Noise Map is not used: its publisher says it must not be used to evaluate noise at individual locations.

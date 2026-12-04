@@ -2558,10 +2558,10 @@ test_that("R16a looks_like_address needs a leading house number and city_of_labe
   expect_equal(env$city_of_label(""), "")
 })
 
-test_that("R16b the app is named Overmaps and offers ten views; Block length has km and mile scales", {
+test_that("R16b the app is named Overmaps and offers sixteen views; Block length has km and mile scales", {
   ui <- as.character(env$ui(NULL))
   expect_true(grepl("Overmaps", ui, fixed = TRUE)); expect_false(grepl("Street Maps", ui, fixed = TRUE)); expect_false(grepl("Königsberg Maps", ui, fixed = TRUE))
-  expect_length(env$views, 10); expect_true(all(c("lights", "nature", "census", "homes") %in% names(env$views))); expect_true("blocks" %in% names(env$views)); expect_equal(names(env$view_blurbs), names(env$views))
+  expect_length(env$views, 16); expect_true(all(c("lights", "nature", "census", "homes", "parking", "food", "transit", "stops", "flood", "jobs") %in% names(env$views))); expect_true("blocks" %in% names(env$views)); expect_equal(names(env$view_blurbs), names(env$views))
   old <- env$unit_env$u; withr::defer(env$unit_env$u <- old)
   env$unit_env$u <- "km"; sk <- env$block_scheme(); expect_equal(sk$short, "200 m"); expect_equal(length(sk$labels), 4)
   expect_equal(as.character(env$block_class(c(50, 150, 300, 900))), sk$labels)
@@ -3663,4 +3663,231 @@ test_that("PE2 the estimate reaches the map caption for a site that has one and 
   expect_false(grepl("estimated population", env$city_note(env$ancient_site("pompeii"), "direction")))
   expect_match(as.character(env$ui(NULL)), "Why do only some ancient sites show a population estimate")
   expect_match(paste(readLines(file.path(dirname(normalizePath(app_file)), "data", "README.md")), collapse = "\n"), "Cutler")
+})
+
+# Parking and Food access
+places_fixture <- function(n_food = 12, lots = TRUE) {
+  cxy <- as.numeric(sf::st_coordinates(env$center_of(lon0, lat0, crs0)))
+  food <- sf::st_sf(geometry = sf::st_sfc(lapply(seq_len(n_food), function(i) sf::st_point(cxy + c(-1200 + 200 * i, 150 * ((i %% 3) - 1)))), crs = crs0))
+  lot <- sf::st_sfc(sf::st_polygon(list(cbind(cxy[1] + c(300, 700, 700, 300, 300), cxy[2] + c(200, 200, 500, 500, 200)))), crs = crs0)
+  list(lots = if (lots) sf::st_union(lot) else NULL, lots_km2 = if (lots) as.numeric(sf::st_area(lot)) / 1e6 else 0, food = if (n_food > 0) food else NULL, n_food = as.integer(n_food), area_km2 = pi * 9)
+}
+test_that("PK1 places_kind tells parking and food apart, leaves out underground garages, and the query asks for both", {
+  x <- sf::st_sf(amenity = c("parking", "parking", "cafe", "bench", NA), shop = c(NA, NA, NA, NA, "bakery"), parking = c("surface", "underground", NA, NA, NA), geometry = sf::st_sfc(replicate(5, sf::st_point(c(0, 0)), simplify = FALSE), crs = 4326))
+  expect_equal(env$places_kind(x), c("parking", NA, "food", NA, "food"))
+  q <- env$places_query(c(xmin = 1, ymin = 2, xmax = 3, ymax = 4), 30); expect_match(q, "parking", fixed = TRUE); expect_match(q, "restaurant", fixed = TRUE); expect_match(q, "supermarket", fixed = TRUE)
+  expect_match(q, "2.000000,1.000000,4.000000,3.000000", fixed = TRUE)
+  res <- list(osm_points = x, osm_lines = x, osm_polygons = NULL); k <- env$keep_places(res)
+  expect_equal(nrow(k$osm_points), 3); expect_null(k$osm_lines)
+})
+test_that("PK2 walking distance follows the streets: a straight street gives distance along it, a disconnected street is unreachable, and the seed is the nearest point", {
+  line <- function(x0, y0, x1, y1) sf::st_linestring(rbind(c(x0, y0), c(x1, y1)))
+  g <- sf::st_sfc(line(0, 0, 500, 0), line(500, 0, 1000, 0), line(1000, 0, 1500, 0), line(0, 5000, 500, 5000), crs = crs0)
+  lines <- sf::st_sf(role = "local", km = 0.5, geometry = g)
+  lines$highway <- "residential"
+  food <- sf::st_sf(geometry = sf::st_sfc(sf::st_point(c(0, 20)), crs = crs0))                       # 20 m off the west end
+  pcs <- env$walk_dist(lines, food, 1600)
+  expect_equal(nrow(pcs), 4)
+  cen <- sf::st_coordinates(sf::st_centroid(sf::st_geometry(pcs))); main <- which(cen[, 2] < 1000); main <- main[order(cen[main, 1])]
+  expect_equal(pcs$dist_m[main][1], 20 + 250, tolerance = 1)                                          # 20 m to the street plus half the first piece
+  expect_gt(pcs$dist_m[main][length(main)], pcs$dist_m[main][1])                                      # farther along the street is farther away
+  expect_true(is.infinite(pcs$dist_m[which(cen[, 2] > 1000)]))                                        # the separate street cannot be reached
+  expect_null(env$walk_dist(lines, NULL, 1600))
+})
+test_that("PK3 Parking and Food access draw in every look, count their legend classes, and say so when nothing is mapped", {
+  l <- demo_lines_prepped(); pl <- places_fixture()
+  for (st in c(names(env$styles), "classic~tritan", "dusk~gray")) {
+    p <- env$make_map(l, "Test", lon0, lat0, 3000, crs0, view = "parking", style = st, places = pl); expect_s3_class(p, "patchwork"); expect_match(p$patches$annotation$caption, "amenity=parking")
+    q <- env$make_map(l, "Test", lon0, lat0, 3000, crs0, view = "food", style = st, places = pl); expect_s3_class(q, "patchwork"); expect_match(q$patches$annotation$subtitle, "minute walk")
+  }
+  f <- tempfile(fileext = ".png"); env$draw_figure(env$make_map(l, "Test", lon0, lat0, 3000, crs0, view = "food", style = "dusk", places = pl), f, "png", "dusk", preview = TRUE); expect_gt(file.size(f), 30000)
+  vd <- env$view_data("food", l, 3000, env$center_of(lon0, lat0, crs0), places = pl); expect_length(vd$levels, 5); expect_equal(sum(vd$km_by) > 0, TRUE)
+  expect_equal(env$view_data("food", l, 3000, env$center_of(lon0, lat0, crs0), places = pl, units = "mi")$levels[1], "Up to 0.25 mi")
+  none <- env$view_data("food", l, 3000, env$center_of(lon0, lat0, crs0), places = places_fixture(0)); expect_false(none$has_food); expect_match(none$subtitle, "no cafes")
+  nop <- env$view_data("parking", l, 3000, env$center_of(lon0, lat0, crs0), places = places_fixture(3, lots = FALSE)); expect_false(nop$has_lots); expect_match(nop$subtitle, "no parking lots")
+  expect_s3_class(env$make_map(l, "Test", lon0, lat0, 3000, crs0, view = "parking", places = places_fixture(3, lots = FALSE)), "patchwork")
+  expect_s3_class(env$make_map(l, "Test", lon0, lat0, 3000, crs0, view = "food", places = places_fixture(0)), "patchwork")
+})
+test_that("PK4 prep_places clips lots to the map, takes the middle of a food building, and keeps nothing outside", {
+  mk <- function(g, ...) sf::st_sf(..., geometry = g)
+  cxy <- as.numeric(sf::st_coordinates(env$center_of(lon0, lat0, crs0)))
+  to4326 <- function(g) sf::st_transform(sf::st_sfc(g, crs = crs0), 4326)
+  lot <- to4326(sf::st_polygon(list(cbind(cxy[1] + c(-100, 100, 100, -100, -100), cxy[2] + c(-100, -100, 100, 100, -100)))))
+  bld <- to4326(sf::st_polygon(list(cbind(cxy[1] + c(500, 520, 520, 500, 500), cxy[2] + c(0, 0, 20, 20, 0)))))
+  far <- to4326(sf::st_point(cxy + c(9000, 0)))
+  res <- list(osm_polygons = rbind(mk(lot, amenity = "parking", shop = NA_character_, parking = "surface"), mk(bld, amenity = NA_character_, shop = "bakery", parking = NA_character_)),
+              osm_points = mk(far, amenity = "cafe", shop = NA_character_, parking = NA_character_))
+  pr <- env$prep_places(res, lon0, lat0, 3000, crs0)
+  expect_equal(pr$lots_km2, 0.04, tolerance = 0.01); expect_equal(pr$n_food, 1L); expect_equal(as.numeric(sf::st_coordinates(pr$food)[1, 1]) - cxy[1], 510, tolerance = 2)
+  empty <- env$prep_places(list(), lon0, lat0, 3000, crs0); expect_null(empty$lots); expect_equal(empty$n_food, 0L)
+})
+test_that("PK5 the shared places download happens only for Parking or Food access, once per place", {
+  calls <- with_stubs(NULL, boundary = st_transform(sq_shape(2500), 4326)); n <- 0L; out <- list()
+  env$load_places <- function(lon, lat, radius_m, crs_m, shape = NULL) { n <<- n + 1L; places_fixture() }
+  env$fetch_roads <- function(lon, lat, radius_m, crs_m, shape = NULL, on_try = NULL, detail = "all") bw_roads()
+  testServer(env$server, {
+    session$setInputs(query = "Elkins", find = 1, choice = "1", radius = 3, labels = TRUE, style = "classic", view = "hierarchy", area = "circle", locals = FALSE, units = "km", draw = 1)
+    out$before <<- n; session$setInputs(view = "parking"); session$flushReact(); out$tiles <<- as.character(output$stats$html)
+    session$setInputs(view = "food"); session$flushReact(); out$after <<- n; out$tiles2 <<- as.character(output$stats$html); out$dl <<- file.size(output$download) > 30000
+  })
+  expect_equal(out$before, 0L); expect_equal(out$after, 1L); expect_match(out$tiles, "Parking"); expect_match(out$tiles2, "Food places"); expect_true(out$dl)
+  expect_equal(env$share_params(list(query = "Elkins", view = "food", units = "km", radius = 3), 1)$v, "food")
+})
+
+
+# Transit, Transit access, Flood zones, and Commuting
+transit_doc <- function() {
+  g <- function(pts) paste0("[", paste(vapply(pts, function(p) if (is.null(p)) "null" else sprintf('{"lat":%.6f,"lon":%.6f}', p[2], p[1]), ""), collapse = ","), "]")
+  rel <- function(id, route, ref, pts) sprintf('{"type":"relation","id":%d,"tags":{"type":"route","route":"%s","ref":"%s"},"members":[{"type":"node","ref":9,"role":"stop","lat":%.6f,"lon":%.6f},{"type":"way","ref":5,"role":"","geometry":%s}]}', id, route, ref, lat0, lon0, g(pts))
+  east <- list(c(lon0 - 0.012, lat0), c(lon0 - 0.004, lat0), NULL, c(lon0 + 0.004, lat0), c(lon0 + 0.012, lat0))
+  north <- list(c(lon0, lat0 - 0.01), c(lon0, lat0 + 0.01))
+  node <- function(id, tags, dx = 0, dy = 0) sprintf('{"type":"node","id":%d,"lat":%.6f,"lon":%.6f,"tags":%s}', id, lat0 + dy, lon0 + dx, tags)
+  els <- c(rel(1, "bus", "12", east), rel(2, "bus", "12", rev(east)), rel(3, "subway", "M1", north), rel(4, "ferry", "F", north), rel(5, "train", "N", list(c(lon0 + 0.002, lat0 - 0.02), c(lon0 + 0.002, lat0 + 0.02))),
+           node(10, '{"highway":"bus_stop"}', 0.0005, 0.0003), node(11, '{"railway":"station","station":"subway"}'), node(12, '{"amenity":"cafe"}'), node(13, '{"highway":"bus_stop"}', -0.003, 0.0004), node(14, '{"railway":"tram_stop"}', 0.003, -0.001))
+  paste0('{"version":0.6,"elements":[', paste(els, collapse = ","), "]}")
+}
+transit_fixture <- function(none = FALSE) env$prep_transit(if (none) list() else env$parse_transit_json(transit_doc()), lon0, lat0, 3000, crs0)
+test_that("TR1 the transit query asks for routes clipped to the box and for stops, the parser sorts them by mode, and the main site's download is refused", {
+  q <- env$transit_query(c(xmin = 1, ymin = 2, xmax = 3, ymax = 4), 30)
+  expect_match(q, "[out:json]", fixed = TRUE); expect_match(q, "out geom(2.000000,1.000000,4.000000,3.000000)", fixed = TRUE); expect_match(q, "bus_stop", fixed = TRUE); expect_match(q, "tram_stop", fixed = TRUE)
+  r <- env$parse_transit_json(transit_doc())
+  expect_equal(nrow(r$routes), 4); expect_equal(as.character(r$routes$mode), c("Bus", "Bus", "Subway & metro", "Train"))       # the ferry is not a mode of the map
+  expect_equal(as.character(r$stops$mode), c("Bus", "Subway & metro", "Bus", "Tram & light rail")); expect_equal(sf::st_crs(r$routes)$epsg, 4326L)
+  expect_equal(nrow(sf::st_cast(sf::st_sf(geometry = sf::st_geometry(r$routes)[1]), "LINESTRING")), 2)                         # the missing point splits one way into two runs
+  expect_null(env$parse_transit_json('{"elements":[]}')$routes)
+  expect_error(env$overpass_get(env$osm_api_url, c(xmin = 1, ymin = 2, xmax = 3, ymax = 4), 10, extra = "transit"), "transit")
+  expect_equal(env$transit_route_mode("trolleybus"), "Bus"); expect_true(is.na(env$transit_route_mode("ferry"))); expect_equal(env$transit_stop_mode(list(railway = "station", station = "light_rail")), "Tram & light rail")
+})
+test_that("TR2 prep_transit merges each mode, counts a line once however many directions are mapped, and leaves out stops outside the map", {
+  tr <- transit_fixture()
+  expect_equal(unname(tr$n_lines), c(1L, 0L, 1L, 1L)); expect_gt(tr$km_by[["Bus"]], 1.2); expect_lt(tr$km_by[["Bus"]], 1.6); expect_equal(tr$km_by[["Tram & light rail"]], 0)
+  expect_equal(unname(tr$n_stops), c(2L, 1L, 1L, 0L)); expect_true(tr$has_transit)
+  far <- env$parse_transit_json(sub(sprintf("%.6f", lon0 + 0.0005), sprintf("%.6f", lon0 + 0.5), transit_doc(), fixed = TRUE)); expect_equal(sum(env$prep_transit(far, lon0, lat0, 3000, crs0)$n_stops), 3L)
+  e <- transit_fixture(TRUE); expect_false(e$has_transit); expect_null(e$routes); expect_equal(sum(e$n_lines), 0)
+})
+test_that("TR3 Transit draws in every look with a legend that counts lines, says so when nothing is mapped, and Transit access measures the walk to a stop", {
+  l <- demo_lines_prepped(); tr <- transit_fixture(); cen <- env$center_of(lon0, lat0, crs0)
+  for (st in c(names(env$styles), "classic~tritan", "dusk~gray")) {
+    p <- env$make_map(l, "Test", lon0, lat0, 3000, crs0, view = "transit", style = st, transit = tr); expect_s3_class(p, "patchwork"); expect_match(p$patches$annotation$subtitle, "transit line")
+    q <- env$make_map(l, "Test", lon0, lat0, 3000, crs0, view = "stops", style = st, transit = tr); expect_s3_class(q, "patchwork"); expect_match(q$patches$annotation$subtitle, "minute walk")
+  }
+  f <- tempfile(fileext = ".png"); env$draw_figure(env$make_map(l, "Test", lon0, lat0, 3000, crs0, view = "transit", style = "dusk", transit = tr), f, "png", "dusk", preview = TRUE); expect_gt(file.size(f), 30000)
+  vd <- env$view_data("transit", l, 3000, cen, transit = tr); expect_equal(vd$tiles[[2]]$value, "3"); expect_equal(vd$tiles[[3]]$value, "4")
+  vs <- env$view_data("stops", l, 3000, cen, transit = tr); expect_true(vs$has_stops); expect_length(vs$levels, 5); expect_equal(env$view_data("stops", l, 3000, cen, transit = tr, units = "mi")$levels[1], "Up to 0.25 mi")
+  e <- transit_fixture(TRUE)
+  expect_false(env$view_data("transit", l, 3000, cen, transit = e)$has_transit); expect_match(env$view_data("transit", l, 3000, cen, transit = e)$subtitle, "no transit routes")
+  expect_false(env$view_data("stops", l, 3000, cen, transit = e)$has_stops); expect_match(env$view_data("stops", l, 3000, cen, transit = e)$subtitle, "no bus stops")
+  expect_s3_class(env$make_map(l, "Test", lon0, lat0, 3000, crs0, view = "transit", transit = e), "patchwork"); expect_s3_class(env$make_map(l, "Test", lon0, lat0, 3000, crs0, view = "stops", transit = e), "patchwork")
+  expect_s3_class(env$make_map(l, "Test", lon0, lat0, 3000, crs0, view = "transit"), "patchwork")      # not loaded yet: no error
+})
+
+flood_fz <- function(extra = TRUE) {
+  sq <- function(x0, y0, w, h) st_polygon(list(cbind(cx + c(x0, x0 + w, x0 + w, x0, x0), cy + c(y0, y0, y0 + h, y0 + h, y0))))
+  g <- list(sq(-1000, -300, 2000, 600), sq(-300, -300, 600, 600), sq(-1400, -900, 600, 400), sq(800, 800, 300, 300), sq(-1200, 600, 400, 400), sq(-2000, 1200, 500, 300))
+  fz <- st_sf(FLD_ZONE = c("AE", "AE", "X", "VE", "D", "X"), ZONE_SUBTY = c(NA, "FLOODWAY", "0.2 PCT ANNUAL CHANCE FLOOD HAZARD", NA, NA, "AREA OF MINIMAL FLOOD HAZARD"),
+              SFHA_TF = c("T", "T", "F", "T", "F", "F"), geometry = st_transform(st_sfc(g, crs = crs0), 4326))
+  if (extra) fz else fz[0, ]
+}
+test_that("FL1 flood_class sorts FEMA's zones into five classes and leaves minimal hazard unshaded", {
+  expect_equal(env$flood_class(c("AE", "AE", "A", "X", "X", "VE", "D", "X", "AO"), c(NA, "FLOODWAY", NA, "0.2 PCT ANNUAL CHANCE FLOOD HAZARD", "AREA OF MINIMAL FLOOD HAZARD", NA, NA, "AREA WITH REDUCED FLOOD RISK DUE TO LEVEE", NA),
+                               c("T", "T", "T", "F", "F", "T", "F", "F", "T")), c(2L, 3L, 2L, 1L, NA, 4L, 5L, 1L, 2L))
+  expect_length(env$flood_levels, 5); expect_false(any(grepl("[–—]", env$flood_levels, perl = TRUE)))
+})
+test_that("FL2 prep_flood clips zones to the map, keeps the stronger class where they overlap, and says so when FEMA has nothing", {
+  pr <- env$prep_flood(flood_fz(), lon0, lat0, 3000, crs0)
+  expect_true(pr$has_flood); expect_equal(nrow(pr$zones), 5); expect_equal(pr$km2[["Floodway"]], 0.36, tolerance = 0.02); expect_equal(pr$km2[["High risk (1% a year)"]], 1.2 - 0.36, tolerance = 0.02)   # the floodway is cut out of the larger zone
+  expect_gt(pr$km2[["Coastal high risk (waves)"]], 0.08); expect_gt(pr$km2[["Not determined"]], 0.1); expect_false(is.null(pr$hazard)); expect_equal(sum(pr$km2 > 0), 5L)
+  small <- env$prep_flood(flood_fz(), lon0, lat0, 1000, crs0); expect_lt(sum(small$km2), sum(pr$km2))
+  none <- env$prep_flood(flood_fz(FALSE), lon0, lat0, 3000, crs0); expect_false(none$has_flood); expect_false(none$failed)
+  expect_true(env$prep_flood(NULL, lon0, lat0, 3000, crs0, failed = TRUE)$failed)
+})
+test_that("FL3 flood_fetch reads every page FEMA returns, asks for the next page where the last said there is more, and reports an error", {
+  feat <- function(z) sprintf('{"type":"Feature","properties":{"FLD_ZONE":"%s","ZONE_SUBTY":null,"SFHA_TF":"T"},"geometry":{"type":"Polygon","coordinates":[[[-79.85,38.92],[-79.84,38.92],[-79.84,38.93],[-79.85,38.92]]]}}', z)
+  pages <- c(sprintf('{"type":"FeatureCollection","features":[%s,%s],"properties":{"exceededTransferLimit":true}}', feat("AE"), feat("A")), sprintf('{"type":"FeatureCollection","features":[%s]}', feat("VE")))
+  urls <- character(); i <- 0L
+  env$req_perform <- function(req, ...) { urls <<- c(urls, req$url); structure(list(), class = "fake") }
+  env$resp_body_string <- function(resp, ...) { i <<- i + 1L; pages[i] }
+  x <- env$flood_fetch(c(xmin = -79.9, ymin = 38.9, xmax = -79.8, ymax = 38.95), 3000, page = 2)
+  expect_equal(nrow(x), 3); expect_equal(length(urls), 2); expect_match(urls[2], "resultOffset=2", fixed = TRUE); expect_match(urls[1], "FLD_ZONE", fixed = TRUE); expect_false(isTRUE(attr(x, "truncated")))
+  i <- 0L; pages <- '{"error":{"code":400,"message":"bad"}}'; expect_error(env$flood_fetch(c(xmin = -79.9, ymin = 38.9, xmax = -79.8, ymax = 38.95), 3000), "error")
+  i <- 0L; pages <- '{"type":"FeatureCollection","features":[]}'; expect_null(env$flood_fetch(c(xmin = -79.9, ymin = 38.9, xmax = -79.8, ymax = 38.95), 3000))
+})
+test_that("FL4 Flood zones draw in every look, count streets inside a high-risk zone, and explain a missing map", {
+  l <- demo_lines_prepped(); cen <- env$center_of(lon0, lat0, crs0); fl <- env$prep_flood(flood_fz(), lon0, lat0, 3000, crs0)
+  for (st in c(names(env$styles), "classic~deutan", "dusk~gray")) { p <- env$make_map(l, "Test", lon0, lat0, 3000, crs0, view = "flood", style = st, flood = fl); expect_s3_class(p, "patchwork"); expect_match(p$patches$annotation$caption, "National Flood Hazard Layer") }
+  f <- tempfile(fileext = ".png"); env$draw_figure(env$make_map(l, "Test", lon0, lat0, 3000, crs0, view = "flood", style = "classic", flood = fl), f, "png", "classic", preview = TRUE); expect_gt(file.size(f), 30000)
+  vd <- env$view_data("flood", l, 3000, cen, flood = fl); expect_true(vd$has_flood); expect_true(is.numeric(vd$risk_km)); expect_gt(vd$risk_km, 0); expect_match(vd$subtitle, "high-risk flood zone"); expect_equal(length(vd$levels), 5)
+  expect_match(env$view_data("flood", l, 3000, cen, flood = env$prep_flood(NULL, lon0, lat0, 3000, crs0))$subtitle, "no digital flood map")
+  expect_match(env$view_data("flood", l, 3000, cen, flood = env$prep_flood(NULL, lon0, lat0, 3000, crs0, failed = TRUE))$subtitle, "did not answer")
+  minimal <- env$prep_flood(flood_fz()[6, ], lon0, lat0, 3000, crs0); vm <- env$view_data("flood", l, 3000, cen, flood = minimal); expect_true(vm$has_flood); expect_match(vm$subtitle, "minimal flood hazard"); expect_equal(vm$tiles[[2]]$value, "0%")
+  expect_s3_class(env$make_map(l, "Test", lon0, lat0, 3000, crs0, view = "flood", flood = minimal), "patchwork"); expect_s3_class(env$make_map(l, "Test", lon0, lat0, 3000, crs0, view = "flood", flood = env$prep_flood(NULL, lon0, lat0, 3000, crs0)), "patchwork")
+})
+
+lodes_tab <- function() data.frame(bg = sprintf("%012d", 1:64), jobs = rep(c(10, 400, 1500, 3, 60, 900, 0, 2500), 8), workers = rep(c(200, 300, 20, 5, 80, 10, 400, 900), 8), year = 2023L, stringsAsFactors = FALSE)
+test_that("JB1 LODES files are named by state, kind and year; the newest year with a file is used; a file is added up by block group from only its two columns", {
+  expect_equal(env$lodes_url("wv", "wac", 2023), "https://lehd.ces.census.gov/data/lodes/LODES8/wv/wac/wv_wac_S000_JT00_2023.csv.gz")
+  expect_equal(env$lodes_url("wv", "rac", 2022L), "https://lehd.ces.census.gov/data/lodes/LODES8/wv/rac/wv_rac_S000_JT00_2022.csv.gz")
+  expect_length(env$lodes_states, 51); expect_false(anyDuplicated(env$lodes_states) > 0); expect_equal(unname(env$lodes_states["54"]), "wv"); expect_true(is.na(env$lodes_states["72"]))
+  env$lodes_env$years <- list(); asked <- character()
+  head <- function(u) { asked <<- c(asked, u); structure(list(status = if (grepl("_2023", u)) 404L else 200L), class = "fake") }
+  env$resp_status <- function(resp) resp$status
+  expect_equal(env$lodes_year("mi", head = head), 2022L); expect_length(asked, 2); expect_equal(env$lodes_year("mi", head = head), 2022L); expect_length(asked, 2)       # the answer is remembered
+  rm("resp_status", envir = env)
+  f <- tempfile(fileext = ".csv.gz"); con <- gzfile(f, "w")
+  writeLines(c("w_geocode,C000,CA01,CNS01", "540010001001001,10,1,2", "540010001001002,5,2,3", "540010002003004,7,0,0"), con); close(con)
+  a <- env$lodes_read(f, "w_geocode"); expect_equal(a$bg, c("540010001001", "540010002003")); expect_equal(a$n, c(15, 7))
+  expect_error(env$lodes_read(f, "h_geocode"), "expected layout")
+})
+test_that("JB2 lodes_state keeps a state's table in the data folder so a second place in the state needs no download, and has nothing for a place without LODES", {
+  d <- withr::local_tempdir(); withr::local_envvar(STREET_MAPS_DATA = d); env$lodes_env$years <- list(wv = 2023L); n <- 0L
+  getter <- function(url) { n <<- n + 1L; tempfile() }
+  reader <- function(file, key) if (key == "w_geocode") data.frame(bg = c("a", "b"), n = c(10, 20)) else data.frame(bg = c("b", "c"), n = c(5, 6))
+  t1 <- env$lodes_state("54", reader = reader, getter = getter); expect_equal(n, 2L); expect_equal(t1$bg, c("a", "b", "c")); expect_equal(t1$jobs, c(10, 20, 0)); expect_equal(t1$workers, c(0, 5, 6)); expect_equal(unique(t1$year), 2023L)
+  t2 <- env$lodes_state("54", reader = reader, getter = getter); expect_equal(n, 2L); expect_equal(t2, t1)
+  expect_null(env$lodes_state("72")); env$lodes_env$years <- list()
+})
+test_that("JB3 commute_class sorts block groups by jobs per resident, and leaves small ones gray", {
+  expect_equal(env$commute_class(c(10, 100, 100, 150, 400, 40, 5000, 0), c(190, 200, 100, 50, 100, 5, 0, 0)), c(1L, 2L, 3L, 4L, 5L, 6L, 5L, 6L))
+  expect_equal(env$commute_class(0, 100), 1L); expect_equal(length(env$commute_scheme()$labels), 6)
+})
+test_that("JB4 prep_commute shades block groups and totals the share inside the map; load_commute reads each state once, and says so when a state or the service fails", {
+  bg <- census_bg(); tab <- lodes_tab()
+  pr <- env$prep_commute(bg, tab, lon0, lat0, 3000, crs0); expect_true(pr$has_commute); expect_equal(pr$n_bg > 0, TRUE); expect_gt(pr$jobs, 0); expect_gt(pr$workers, 0); expect_lt(pr$jobs, sum(tab$jobs) + 1); expect_equal(pr$years, 2023L)
+  big <- env$prep_commute(bg, tab, lon0, lat0, 6000, crs0); expect_gt(big$jobs, pr$jobs - 1)
+  expect_false(env$prep_commute(NULL, NULL, lon0, lat0, 3000, crs0)$has_commute)
+  seen <- character(); env$census_fetch <- function(bb) census_bg()
+  ok <- env$load_commute(lon0, lat0, 3000, crs0, lookup = function(f) { seen <<- c(seen, f); lodes_tab() }); expect_true(ok$has_commute); expect_equal(seen, "00")
+  no <- env$load_commute(lon0, lat0, 3000, crs0, lookup = function(f) NULL); expect_true(no$unavailable); expect_false(no$has_commute)
+  bad <- env$load_commute(lon0, lat0, 3000, crs0, lookup = function(f) stop("boom")); expect_true(bad$failed)
+  env$census_fetch <- function(bb) stop("down"); expect_true(env$load_commute(lon0, lat0, 3000, crs0)$failed)
+})
+test_that("JB5 Commuting draws in every look, reports totals and years, and explains each way it can have nothing", {
+  l <- demo_lines_prepped(); cen <- env$center_of(lon0, lat0, crs0); cm <- env$prep_commute(census_bg(), lodes_tab(), lon0, lat0, 3000, crs0)
+  for (st in c(names(env$styles), "classic~protan", "dusk~gray")) { p <- env$make_map(l, "Test", lon0, lat0, 3000, crs0, view = "jobs", style = st, commute = cm); expect_s3_class(p, "patchwork"); expect_match(p$patches$annotation$caption, "LODES") }
+  f <- tempfile(fileext = ".png"); env$draw_figure(env$make_map(l, "Test", lon0, lat0, 3000, crs0, view = "jobs", style = "dusk", commute = cm), f, "png", "dusk", preview = TRUE); expect_gt(file.size(f), 30000)
+  vd <- env$view_data("jobs", l, 3000, cen, commute = cm); expect_true(vd$has_commute); expect_match(vd$subtitle, "jobs are located"); expect_match(vd$subtitle, "jobs for every employed resident"); expect_match(vd$tiles[[2]]$note, "2023")
+  expect_match(env$view_data("jobs", l, 3000, cen, commute = env$prep_commute(NULL, NULL, lon0, lat0, 3000, crs0))$subtitle, "United States")
+  expect_match(env$view_data("jobs", l, 3000, cen, commute = env$prep_commute(NULL, NULL, lon0, lat0, 3000, crs0, failed = TRUE))$subtitle, "did not answer")
+  expect_match(env$view_data("jobs", l, 3000, cen, commute = env$prep_commute(NULL, NULL, lon0, lat0, 3000, crs0, unavailable = TRUE))$subtitle, "no jobs data for this state")
+  expect_s3_class(env$make_map(l, "Test", lon0, lat0, 3000, crs0, view = "jobs", commute = env$prep_commute(NULL, NULL, lon0, lat0, 3000, crs0)), "patchwork")
+})
+test_that("TF1 each new map type loads its own data only when chosen, once per place, and in a comparison", {
+  calls <- with_stubs(NULL, boundary = st_transform(sq_shape(2500), 4326)); n <- c(transit = 0L, flood = 0L, commute = 0L); out <- list()
+  env$load_transit <- function(lon, lat, radius_m, crs_m, shape = NULL) { n[["transit"]] <<- n[["transit"]] + 1L; transit_fixture() }
+  env$load_flood <- function(lon, lat, radius_m, crs_m, shape = NULL) { n[["flood"]] <<- n[["flood"]] + 1L; env$prep_flood(flood_fz(), lon, lat, radius_m, crs_m, shape) }
+  env$load_commute <- function(lon, lat, radius_m, crs_m, shape = NULL) { n[["commute"]] <<- n[["commute"]] + 1L; env$prep_commute(census_bg(), lodes_tab(), lon, lat, radius_m, crs_m, shape) }
+  env$fetch_roads <- function(lon, lat, radius_m, crs_m, shape = NULL, on_try = NULL, detail = "all") bw_roads()
+  testServer(env$server, {
+    session$setInputs(query = "Elkins", find = 1, choice = "1", radius = 3, labels = TRUE, style = "classic", view = "hierarchy", area = "circle", locals = FALSE, units = "km", draw = 1)
+    out$before <<- n
+    for (v in c("transit", "stops", "flood", "jobs")) { session$setInputs(view = v); session$flushReact(); out[[v]] <<- as.character(output$stats$html); out[[paste0(v, "_dl")]] <<- file.size(output$download) > 30000 }
+  })
+  expect_equal(unname(out$before), c(0L, 0L, 0L)); expect_equal(unname(n), c(1L, 1L, 1L))
+  expect_match(out$transit, "Transit lines"); expect_match(out$stops, "Stops mapped"); expect_match(out$flood, "high-risk zone"); expect_match(out$jobs, "Employed residents")
+  expect_true(all(unlist(out[c("transit_dl", "stops_dl", "flood_dl", "jobs_dl")])))
+  calls2 <- with_stubs(NULL); cmp_geo(calls2); n[] <- 0L
+  g <- cmp_g(); g$lines <- env$prep_lines(bw_roads(), lon0, lat0, 3000, crs0)
+  for (v in c("transit", "flood", "jobs")) { r <- env$compare_build(g, "Morgantown", v, "classic", "km"); expect_null(r$error); expect_s3_class(r$fig, "patchwork") }
+  expect_equal(unname(n), c(2L, 2L, 2L))
+  expect_equal(env$share_params(list(query = "Elkins", view = "jobs", units = "km", radius = 3), 1)$v, "jobs")
 })

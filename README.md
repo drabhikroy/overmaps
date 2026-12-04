@@ -6,7 +6,7 @@ Geek out on streets.
 [![R Shiny](https://img.shields.io/badge/built%20with-R%20Shiny-1f6fb2.svg)](https://shiny.posit.co/)
 [![Release](https://img.shields.io/github/v/release/drabhikroy/overmaps?display_name=tag)](https://github.com/drabhikroy/overmaps/releases/latest)
 
-Overmaps turns the street network of any place into a poster-quality map. Type an address, a city, or a landmark, choose what you want to see, and download a print-ready file. The maps cover the road hierarchy, posted speed limits, which way the streets run, block length, street density, bike and walk paths, street lights, nature and water, and, for places in the United States, population and housing from the 2020 Census. A second page, Historical maps, does the same kind of work for the roads of the Roman Empire, the street plans of ninety ancient sites, and modeled caravan routes across the Egyptian desert.
+Overmaps turns the street network of any place into a poster-quality map. Type an address, a city, or a landmark, choose what you want to see, and download a print-ready file. The maps cover the road hierarchy, posted speed limits, which way the streets run, block length, street density, bike and walk paths, street lights, nature and water, parking, walking distance to food, and, for places in the United States, population and housing from the 2020 Census. A second page, Historical maps, does the same kind of work for the roads of the Roman Empire, the street plans of ninety ancient sites, and modeled caravan routes across the Egyptian desert.
 
 ![The Overmaps app showing the road hierarchy of Morgantown, West Virginia, in the Classic look on the light page. The sidebar with the place, map type, and look choices is on the left, and the finished map with its legend is on the right.](docs/overmaps-classic.png)
 
@@ -44,6 +44,12 @@ Search by address, city, or landmark. Address suggestions appear as you type, in
 | Bike & walk | Sidewalks, bike lanes, and paths, as tagged in OpenStreetMap. |
 | Street lights | Lit streets and mapped street lamps glowing against a night version of the chosen look. The map reports how much lighting is mapped, because OpenStreetMap volunteers tag lighting unevenly from place to place. |
 | Nature & water | Parks, woods, grass, lakes, rivers, and the sea, drawn softly under the streets, with the share of the map each one covers. |
+| Parking | The parking lots and above-ground garages mapped in OpenStreetMap, drawn under the streets, with their share of the map. Street-side parking and underground garages are not included. |
+| Food access | Each street colored by the walk along the streets to the nearest cafe, restaurant, or food shop mapped in OpenStreetMap, in classes of 400 meters (about five minutes on foot) or a quarter mile. The map reports how much street is within a five minute walk, and a place with little mapped looks farther from food than it is. |
+| Transit | Bus, tram and light rail, subway, and train routes drawn over faint streets, with their stops and stations, from the routes and stops mapped in OpenStreetMap. Lines are counted once however many directions are mapped. It shows where service runs, not how often. |
+| Transit access | Each street colored by the walk along the streets to the nearest bus stop, tram stop, or station, in the same classes as Food access. |
+| Flood zones | U.S. places. FEMA's flood zones (the effective flood insurance rate maps) shaded from moderate risk (0.2% a year) through high risk (1% a year), floodway, and coastal high risk, with the share of the map and the length of street in a high-risk zone. |
+| Commuting | U.S. places. Each 2020 block group shaded by jobs located there per employed resident who lives there (Census LODES), in fixed classes, so job centers and bedroom areas stand out. It shows where homes and jobs are, not who travels where. |
 | Population | U.S. only. Census block groups shaded by residents per square kilometer (or square mile) from the 2020 Census, with the streets drawn over them. The classes are fixed, so two places compare fairly, and the total is an estimate because a block group at the edge counts only for the part inside the map. |
 | Housing | U.S. only. The same block groups shaded by housing units per square kilometer (or square mile). Outside the United States, or if the Census service does not answer, both maps draw the streets alone and say so. |
 
@@ -198,7 +204,7 @@ Overmaps has no accounts and no telemetry. Place text goes to the services that 
 
 - **Street data.** Street geometry comes from OpenStreetMap through the Overpass API, with several mirrors tried in turn.
 - **Places.** Places are found with Nominatim, suggestions come from Photon, and U.S. house numbers can be matched against the Census Bureau geocoder.
-- **Extra downloads.** The Bike & walk, Street lights, and Nature & water maps each ask for one more download, only when chosen. The Population and Housing maps ask the Census Bureau's TIGERweb service for the block groups around the map, and send only the map's bounding box.
+- **Extra downloads.** The Bike & walk, Street lights, Nature & water, Parking, Food access, Transit, and Transit access maps each ask for one more download, only when chosen (Parking and Food access share one, and so do Transit and Transit access). The Flood zones map asks FEMA's flood map service for the zones in the map's bounding box, and the Commuting map asks the Census Bureau's LEHD server for the state's jobs files (kept in the app's data folder after the first time). The Population and Housing maps ask the Census Bureau's TIGERweb service for the block groups around the map, and send only the map's bounding box.
 - **Drawing.** Roads are classed by role, projected to a local UTM zone so distances are true, and drawn with ggplot2 and patchwork.
 - **Bundled data.** The Roman roads come from the bundled Itiner-e data (see [data/README.md](data/README.md)).
 
@@ -264,6 +270,8 @@ Required notice: Copyright 2026 Abhik Roy.
 
 - Map data: OpenStreetMap contributors (ODbL).
 - Population and housing: U.S. Census Bureau, 2020 Census, through TIGERweb.
+- Flood zones: Federal Emergency Management Agency, National Flood Hazard Layer.
+- Commuting: U.S. Census Bureau, LEHD Origin-Destination Employment Statistics (LODES8).
 - Population estimates for ancient sites: the studies listed in [data/README.md](data/README.md).
 - Roman roads: Itiner-e (CC BY 4.0).
 - Travel times: Hotham (CC BY 4.0).
