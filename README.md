@@ -59,7 +59,7 @@ Search by address, city, or landmark. Address suggestions appear as you type, in
 
 ### Looks and page theme
 
-Every map can be redrawn in any of three looks without downloading the streets again. Classic is the default, Dusk is a dark, night-sky palette, and Mono is for black and white printing.
+Every map can be redrawn in any of four looks without downloading the streets again. Classic is the default, Dusk is a dark, night-sky palette, Mono is for black and white printing, and Print is a white sheet with lighter shading that saves ink on a home color printer. Under the look, you can give the poster your own title or hide the summary line; the source note always stays, because the data licenses require credit.
 
 <p>
   <img src="docs/overmaps-dusk.png" alt="Morgantown's block lengths in the Dusk look. A dark navy sheet with the shortest blocks glowing light blue." width="49%">
@@ -124,10 +124,13 @@ Modeled camel caravan routes across the Eastern Desert in the Ptolemaic and Roma
 
 Choose a file type (PNG, JPEG, TIFF, PDF, SVG, or EPS) and a resolution (150 dpi, 300 dpi, 600 dpi, or Maximum) side by side, at print sizes from 8 by 10 to 24 by 30 inches. PDF, SVG, and EPS are vector files, so their resolution menu offers only Vector. Very large sizes at high resolution are held to a file-size limit of about 45 million pixels. Maximum uses the most the size allows, and the page says when a size is capped. Every Download section also has a Color vision of the file menu, which starts at Standard.
 
+On Current maps, Numbers (CSV) saves the figures behind the map as a small spreadsheet: the summary line, the sources, the figures under the map, and the amount in each legend class, in the units on screen. Alt text for this map, below the buttons, holds a ready-made description to copy when you post or embed the picture.
+
 ### In the app
 
 - **Expand.** The Expand button in the header gives the map the whole window on Current maps and on Historical maps. Esc or Exit expand goes back.
-- **Settings.** The Settings page, at the right end of the header, holds the choices that apply to the whole app. These are the Color vision setting, the place-suggestion and remember-my-settings switches with their privacy notes, and the download counts.
+- **Settings.** The Settings page, at the right end of the header, holds the choices that apply to the whole app. These are the Color vision setting, the place-suggestion and remember-my-settings switches with their privacy notes, and the download counts. Saved downloads lists the street downloads and Census jobs files kept on this computer, with a Clear button for each.
+- **Map types.** The Current maps picker groups its sixteen map types under Streets, Getting around, Places and people, and Hazards and jobs. The four that use U.S. government data are tagged U.S. only, and are dimmed with a note when the chosen place is elsewhere.
 - **Color vision.** The Color vision setting offers Standard, Deuteranopia, Protanopia, Tritanopia, and Grayscale. It recolors the buttons, tabs, and links of the app itself. On the maps, speed limits, direction, and nature and water get new colors for each kind of color blindness, and Grayscale turns every map into lightness steps. The palettes were checked under simulated color vision, and line weights and legends carry meaning too.
 - **Help.** The Help tab answers common questions, lists every source and credit, and shows the version and license.
 
@@ -217,6 +220,7 @@ Overmaps has no accounts and no telemetry. Place text goes to the services that 
 | `app.R` | The whole app, including the interface, the server, and the map drawing. |
 | `install.R`, `launch.R`, `run_overmaps.R`, `launch_overmaps.command` | Package installation and the ways to start the app. |
 | `check_servers.R` | A report of which OpenStreetMap servers your computer can reach, and how fast. |
+| `check_data.R` | Asks each data service behind the extra map types (Census, FEMA, LODES, and Overpass) once and reports whether it answered in the form the app expects. |
 | `data/` | The bundled map data. See [data/README.md](data/README.md). |
 | `data-raw/` | The scripts that build the bundled data, and `check_site.R`, which diagnoses one ancient site. |
 | `docs/` | The screenshots used in this file. |

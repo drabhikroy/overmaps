@@ -3875,7 +3875,7 @@ test_that("TF1 each new map type loads its own data only when chosen, once per p
   calls <- with_stubs(NULL, boundary = st_transform(sq_shape(2500), 4326)); n <- c(transit = 0L, flood = 0L, commute = 0L); out <- list()
   env$load_transit <- function(lon, lat, radius_m, crs_m, shape = NULL) { n[["transit"]] <<- n[["transit"]] + 1L; transit_fixture() }
   env$load_flood <- function(lon, lat, radius_m, crs_m, shape = NULL) { n[["flood"]] <<- n[["flood"]] + 1L; env$prep_flood(flood_fz(), lon, lat, radius_m, crs_m, shape) }
-  env$load_commute <- function(lon, lat, radius_m, crs_m, shape = NULL) { n[["commute"]] <<- n[["commute"]] + 1L; env$prep_commute(census_bg(), lodes_tab(), lon, lat, radius_m, crs_m, shape) }
+  env$load_commute <- function(lon, lat, radius_m, crs_m, shape = NULL, ...) { n[["commute"]] <<- n[["commute"]] + 1L; env$prep_commute(census_bg(), lodes_tab(), lon, lat, radius_m, crs_m, shape) }
   env$fetch_roads <- function(lon, lat, radius_m, crs_m, shape = NULL, on_try = NULL, detail = "all") bw_roads()
   testServer(env$server, {
     session$setInputs(query = "Elkins", find = 1, choice = "1", radius = 3, labels = TRUE, style = "classic", view = "hierarchy", area = "circle", locals = FALSE, units = "km", draw = 1)
@@ -3890,4 +3890,84 @@ test_that("TF1 each new map type loads its own data only when chosen, once per p
   for (v in c("transit", "flood", "jobs")) { r <- env$compare_build(g, "Morgantown", v, "classic", "km"); expect_null(r$error); expect_s3_class(r$fig, "patchwork") }
   expect_equal(unname(n), c(2L, 2L, 2L))
   expect_equal(env$share_params(list(query = "Elkins", view = "jobs", units = "km", radius = 3), 1)$v, "jobs")
+})
+
+# Picker groups, availability, numbers, alt text, poster text, Print look, saved downloads
+test_that("UX1 the map picker groups all sixteen map types under four headings, each with an even count, and tags the U.S.-only ones", {
+  expect_setequal(unlist(env$view_groups, use.names = FALSE), names(env$views)); expect_false(anyDuplicated(unlist(env$view_groups)) > 0)
+  expect_true(all(lengths(env$view_groups) %% 2 == 0)); expect_true(all(env$us_only_views %in% names(env$views)))
+  h <- as.character(env$grouped_view_picker("view", "Map type", "flood"))
+  expect_equal(lengths(regmatches(h, gregexpr('type="radio"', h, fixed = TRUE))), 16L); expect_equal(lengths(regmatches(h, gregexpr('role="group"', h, fixed = TRUE))), 4L)
+  expect_equal(lengths(regmatches(h, gregexpr("U.S. only", h, fixed = TRUE))), 4L); expect_match(h, 'value="flood" checked="checked"', fixed = TRUE)
+  expect_match(h, 'shiny-input-radiogroup', fixed = TRUE); expect_match(h, 'aria-labelledby="view-group-1"', fixed = TRUE)
+  expect_true(env$is_us_label("Elkins, Randolph County, West Virginia, United States")); expect_true(env$is_us_label("Austin, Texas, United States of America"))
+  expect_false(env$is_us_label("Paris, Ile-de-France, France")); expect_false(env$is_us_label("United States Road, Nairobi, Kenya")); expect_false(env$is_us_label(NA))
+})
+test_that("UX2 map_numbers lists the figures and legend classes in the unit on screen, escapes formulas, and writes a CSV Excel can read", {
+  l <- demo_lines_prepped(); cen <- env$center_of(lon0, lat0, crs0)
+  fl <- env$prep_flood(flood_fz(), lon0, lat0, 3000, crs0); vd <- env$view_data("flood", l, 3000, cen, flood = fl)
+  d <- env$map_numbers(vd, "=HYPERLINK(\"x\")", "flood")
+  expect_named(d, c("section", "item", "value", "unit")); expect_equal(d$value[d$item == "Map type"], "Flood zones"); expect_equal(d$value[d$item == "Place"], "'=HYPERLINK(\"x\")")
+  expect_equal(sum(d$section == "Share of the map"), 5L); expect_true(all(c("Figures", "Map") %in% d$section))
+  vt <- env$view_data("transit", l, 3000, cen, transit = transit_fixture())
+  dk <- env$map_numbers(vt, "Test", "transit", "km"); dm <- env$map_numbers(env$view_data("transit", l, 3000, cen, transit = transit_fixture(), units = "mi"), "Test", "transit", "mi")
+  bus_k <- as.numeric(dk$value[dk$section == "Street length by class" & dk$item == "Bus"]); bus_m <- as.numeric(dm$value[dm$section == "Street length by class" & dm$item == "Bus"])
+  expect_equal(bus_k / bus_m, 1.609344, tolerance = 1e-3); expect_equal(dm$unit[dm$section == "Street length by class"][1], "mi"); expect_equal(sum(dk$section == "Transit lines"), 4L)
+  expect_equal(sum(as.numeric(dk$value[dk$section == "Share of street length"])), 100, tolerance = 0.05)
+  vj <- env$view_data("jobs", l, 3000, cen, commute = env$prep_commute(census_bg(), lodes_tab(), lon0, lat0, 3000, crs0)); dj <- env$map_numbers(vj, "Test", "jobs")
+  expect_equal(sum(dj$section == "Jobs and workers"), 2L)
+  for (v in c("hierarchy", "speed", "direction", "blocks", "density")) expect_gt(nrow(env$map_numbers(env$view_data(v, l, 3000, cen), "Test", v)), 5)
+  f <- tempfile(fileext = ".csv"); env$write_numbers_csv(dk, f)
+  expect_identical(readBin(f, "raw", 3), as.raw(c(0xef, 0xbb, 0xbf))); back <- utils::read.csv(f, fileEncoding = "UTF-8-BOM"); expect_equal(nrow(back), nrow(dk)); expect_named(back, names(dk))
+})
+test_that("UX3 a custom title replaces the place name on the poster, the summary line can be hidden, and the source note always stays", {
+  l <- demo_lines_prepped()
+  p <- env$make_map(l, "Elkins", lon0, lat0, 3000, crs0, view = "hierarchy", title = "Our <b>town</b>", show_summary = FALSE)
+  expect_match(p$patches$annotation$title, "Our &lt;b&gt;town&lt;/b&gt;", fixed = TRUE); expect_null(p$patches$annotation$subtitle); expect_match(p$patches$annotation$caption, "OpenStreetMap contributors")
+  q <- env$make_map(l, "Elkins", lon0, lat0, 3000, crs0, view = "hierarchy"); expect_match(q$patches$annotation$title, "Elkins"); expect_false(is.null(q$patches$annotation$subtitle))
+  f <- tempfile(fileext = ".png"); env$draw_figure(p, f, "png", "classic", preview = TRUE); expect_gt(file.size(f), 30000)
+})
+test_that("UX4 the Print look is a white sheet with Classic's line colors and color vision sets, and Street lights stays readable on it", {
+  expect_true("print" %in% names(env$styles)); pr <- env$get_style("print")
+  expect_equal(pr$bg, "#ffffff"); expect_equal(pr$plate, "#ffffff"); expect_equal(pr$speed, env$styles$classic$speed)
+  expect_equal(env$get_style("print~deutan")$speed, env$get_style("classic~deutan")$speed); expect_equal(env$get_style("print~gray")$night$bg, "#ffffff")
+  np <- env$night_palette(pr, "print"); expect_equal(np$bg, "#ffffff"); expect_equal(np$ink, pr$ink)
+  expect_equal(env$night_palette(env$get_style("classic"), "classic")$ink, env$styles$classic$bg)          # the other looks keep their night sheet
+  ink <- function(h) { v <- grDevices::col2rgb(h)[, 1] / 255; v <- ifelse(v <= 0.03928, v / 12.92, ((v + 0.055) / 1.055)^2.4); sum(v * c(0.2126, 0.7152, 0.0722)) }
+  expect_gt((1.05) / (ink(pr$faint) + 0.05), 4.5); expect_true(all(diff(vapply(pr$dens, ink, 0)) < 0))     # caption text is readable; fills run light to dark
+  l <- demo_lines_prepped()
+  for (v in c("hierarchy", "lights", "flood")) { p <- env$make_map(l, "Test", lon0, lat0, 3000, crs0, view = v, style = "print", flood = env$prep_flood(flood_fz(), lon0, lat0, 3000, crs0)); expect_s3_class(p, "patchwork") }
+  expect_true(env$log_download("png", "hierarchy", "print", file = tempfile(fileext = ".csv")))
+})
+test_that("UX5 saved downloads are listed by kind and can be cleared, and the first download for a state names it and its size", {
+  d <- withr::local_tempdir(); withr::local_envvar(STREET_MAPS_DATA = d)
+  saveRDS(1:10, file.path(env$roads_cache_dir(), "roads_a.rds")); saveRDS(1:10, file.path(env$roads_cache_dir(), "roads_b.rds"))
+  saveRDS(lodes_tab(), file.path(env$lodes_cache_dir(), "lodes_wv_2023.rds")); saveRDS(lodes_tab(), file.path(env$lodes_cache_dir(), "lodes_in_2022.rds"))
+  sd <- env$saved_data_summary(); expect_equal(sd$roads$n, 2L); expect_equal(sd$jobs$n, 2L); expect_equal(sd$jobs$states, c("Indiana", "West Virginia")); expect_gt(sd$jobs$mb, 0)
+  env$lodes_env$years <- list(wv = 2023L); expect_equal(env$clear_saved_data("jobs"), 2L); expect_length(env$lodes_env$years, 0); expect_equal(env$saved_data_summary()$jobs$n, 0L)
+  expect_equal(env$clear_saved_data("roads"), 2L); expect_equal(env$saved_data_summary()$roads$n, 0L)
+  expect_equal(env$fmt_mb(0.05), "under 0.1 MB"); expect_equal(env$fmt_mb(3.24), "3.2 MB"); expect_equal(env$fmt_mb(140.6), "141 MB")
+  env$lodes_env$years <- list(wv = 2023L); said <- NULL
+  t <- env$lodes_state("54", reader = function(file, key) data.frame(bg = "a", n = 1), getter = function(url) tempfile(), on_download = function(name, mb) said <<- list(name, mb), size = function(u) 2.5)
+  expect_equal(said, list("West Virginia", 5)); said <- NULL
+  env$lodes_state("54", reader = function(file, key) stop("not again"), getter = function(url) stop("not again"), on_download = function(name, mb) said <<- 1); expect_null(said)   # kept: nothing to wait for
+  expect_equal(env$lodes_wait_text("West Virginia", 5), "Downloading the Census jobs files for West Virginia (about 5.0 MB)"); expect_equal(env$lodes_wait_text("Texas", 212.4), "Downloading the Census jobs files for Texas (about 212 MB)")
+  expect_equal(env$lodes_wait_text("Ohio", NA), "Downloading the Census jobs files for Ohio"); expect_length(env$lodes_state_names, 51); expect_setequal(names(env$lodes_state_names), names(env$lodes_states))
+  env$lodes_env$years <- list()
+})
+test_that("UX6 the app dims U.S.-only maps for a place elsewhere, offers the numbers and alt text, and a custom title reaches the download", {
+  calls <- with_stubs(NULL); env$fetch_roads <- function(lon, lat, radius_m, crs_m, shape = NULL, on_try = NULL, detail = "all") bw_roads(); out <- list()
+  testServer(env$server, {
+    session$setInputs(query = "Elkins", find = 1, choice = "1", radius = 3, labels = TRUE, style = "classic", view = "hierarchy", area = "circle", locals = FALSE, units = "km", draw = 1)
+    out$us <<- output$view_avail
+    out$alt <<- as.character(output$alt_box$html)
+    csv <- output$download_csv; out$csv <<- utils::read.csv(csv, fileEncoding = "UTF-8-BOM")
+    session$setInputs(poster_title = "  My   poster\n", show_summary = FALSE); out$title <<- built()$patches$annotation$title; out$sub <<- built()$patches$annotation$subtitle
+    out$dl <<- file.size(output$download) > 30000
+    session$setInputs(reset = 1)
+    session$setInputs(choice = "2"); out$other <<- as.character(output$view_avail$html)
+  })
+  expect_true(is.null(out$us) || !nzchar(as.character(out$us$html %||% ""))); expect_match(out$other, "nothing to show for this place")
+  expect_match(out$alt, "Map of the streets"); expect_match(out$alt, "Copy alt text"); expect_equal(out$csv$value[out$csv$item == "Map type"], "Road hierarchy")
+  expect_match(out$title, "My   poster", fixed = TRUE); expect_null(out$sub); expect_true(out$dl)
 })

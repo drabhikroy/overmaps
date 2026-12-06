@@ -2,6 +2,13 @@
 
 ## 1.1.0
 
+- The Current maps picker groups its sixteen map types under four headings and tags the four U.S.-only ones. For a place outside the United States, those four are dimmed with a note.
+- Print is a fourth look: a white sheet with Classic's colors and lighter shading, to save ink on a home printer.
+- A poster can have its own title, and the summary line can be hidden. The source note always stays.
+- Numbers (CSV) saves the figures behind a map as a spreadsheet, and Alt text for this map offers a description ready to copy.
+- Settings lists the street downloads and Census jobs files saved on this computer, with a Clear button for each. The first Commuting map for a state names the state and the size of its download.
+- `check_data.R` checks that the Census, FEMA, LODES, and Overpass services still answer in the form the app expects.
+- Choosing another match under Not the right one? now keeps that match; before, the list went back to the first one.
 - Transit and Transit access are two new map types that use OpenStreetMap only. Transit draws bus, tram and light rail, subway, and train routes with their stops; Transit access colors each street by the walk to the nearest stop.
 - Flood zones is a new map type for places in the United States, from FEMA's National Flood Hazard Layer, with the share of the map and the street length in a high-risk zone.
 - Commuting is a new map type for places in the United States, from the Census Bureau's LODES jobs data: each block group is shaded by jobs per employed resident.

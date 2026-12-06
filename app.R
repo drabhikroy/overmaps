@@ -86,7 +86,16 @@ styles <- list(
                  dir = c("#000000", "#2f2f2f", "#5c5c5c", "#7a7a7a", "#8c8c8c", "#7a7a7a", "#5c5c5c", "#2f2f2f"),   # gray cannot tell NE from NW
                  dens = c("#e6e6e6", "#c8c8c8", "#a3a3a3", "#7a7a7a", "#4a4a4a", "#111111"),
                  night = list(bg = "#0b0b0b", plate = "#151515", glow = "#ffffff"),
-                 nature = list(water = "#505050", river = "#2a2a2a", wood = "#b4b4b4", park = "#dcdcdc", street = "#6a6a6a"))
+                 nature = list(water = "#505050", river = "#2a2a2a", wood = "#b4b4b4", park = "#dcdcdc", street = "#6a6a6a")),
+  # Print: for home printers. A plain white sheet with no tinted plate, Classic's line colors (lines use little ink), and lighter fills for the large shaded
+  # areas. Street lights stays on white too, with the lit streets in Classic's orange.
+  print   = list(label = "Print", bg = "#ffffff", ink = "#1c1f24", muted = "#4f5760", faint = "#5f6770",
+                 ring = "#c8c8c8", plate = "#ffffff", cols = c("#a6372a", "#d9822b", "#1f3a5a", "#5d7b99", "#b9c3cd"),
+                 speed = c("#2b7a9b", "#3d8f72", "#9c7a08", "#c4601a", "#b3261e"),
+                 dir = c("#2a4d8f", "#356698", "#00899f", "#a6993f", "#d9822b", "#bb5f52", "#9c3d62", "#6f457b"),
+                 dens = c("#d6e6f5", "#a9cbe8", "#7aaad6", "#4d88c0", "#2866a2", "#0c4680"),
+                 night = list(bg = "#ffffff", plate = "#ffffff", glow = "#c4601a"),
+                 nature = list(water = "#cfe3f1", river = "#7fb0d3", wood = "#c2d6b1", park = "#e7efd9", street = "#6f7781"))
 )
 # Color vision. A person can pick a palette that stays readable for their eyes. Each look keeps its paper, ink, and rings and swaps only the colors that carry
 # meaning: speed, direction, and the nature map for the three kinds of color blindness, and every color for grayscale (where lightness does all the work).
@@ -120,6 +129,9 @@ cvd_override <- list(
                 nature = list(water = "#2c2c2c", river = "#c4c4c4", wood = "#6e6e6e", park = "#484848", street = "#ececec"),
                 night = list(bg = "#121c2b", plate = "#17263b", glow = "#ffffff"))),
   mono = list())
+# Print shares Classic's line colors, so it shares Classic's color vision sets; only grayscale's night sheet changes, to stay white.
+cvd_override$print <- cvd_override$classic
+cvd_override$print$gray$night <- list(bg = "#ffffff", plate = "#ffffff", glow = "#111111")
 # A style key is a look name, optionally followed by "~" and a color vision mode ("dusk~tritan"). Unknown or missing pieces fall back to Classic and Standard
 # (the value comes from the browser, so it is checked here).
 split_style <- function(x) {
@@ -930,6 +942,22 @@ prune_cache <- function(keep = 40) {
   invisible(sum(file.remove(old)))
 }
 
+# What the app keeps on this computer between runs: street downloads (the newest 40 places) and the Census jobs tables (one per state). Both can be
+# downloaded again, so clearing them only costs time.
+saved_data_summary <- function() {
+  one <- function(dir, pattern) { f <- list.files(dir, pattern = pattern, full.names = TRUE); list(n = length(f), mb = sum(file.size(f), na.rm = TRUE) / 1e6, files = f) }
+  roads <- one(roads_cache_dir(), "^roads_.*\\.rds$"); jobs <- one(lodes_cache_dir(), "^lodes_[a-z]{2}_[0-9]{4}\\.rds$")
+  ab <- sub("^lodes_([a-z]{2})_.*$", "\\1", basename(jobs$files)); jobs$states <- sort(unname(lodes_state_names[match(ab, lodes_states)]))
+  list(roads = roads, jobs = jobs, dir = data_dir())
+}
+clear_saved_data <- function(which = c("roads", "jobs")) {
+  which <- match.arg(which)
+  f <- if (which == "roads") list.files(roads_cache_dir(), pattern = "^roads_.*\\.rds$", full.names = TRUE) else list.files(lodes_cache_dir(), pattern = "^lodes_.*\\.rds$", full.names = TRUE)
+  if (which == "jobs") lodes_env$years <- list()
+  invisible(sum(file.remove(f)))
+}
+fmt_mb <- function(mb) if (mb < 0.1) "under 0.1 MB" else if (mb < 10) paste(format(round(mb, 1), nsmall = 1), "MB") else paste(round(mb), "MB")
+
 # Split clipped geometries into single-part lines without losing any part. Casting a column that
 # mixes LINESTRING and MULTILINESTRING straight to LINESTRING keeps only the first part of each
 # multi-part geometry, which silently dropped street length (roads that leave and re-enter the
@@ -1355,6 +1383,13 @@ lodes_states <- c("01" = "al", "02" = "ak", "04" = "az", "05" = "ar", "06" = "ca
                   "17" = "il", "18" = "in", "19" = "ia", "20" = "ks", "21" = "ky", "22" = "la", "23" = "me", "24" = "md", "25" = "ma", "26" = "mi", "27" = "mn", "28" = "ms", "29" = "mo",
                   "30" = "mt", "31" = "ne", "32" = "nv", "33" = "nh", "34" = "nj", "35" = "nm", "36" = "ny", "37" = "nc", "38" = "nd", "39" = "oh", "40" = "ok", "41" = "or", "42" = "pa",
                   "44" = "ri", "45" = "sc", "46" = "sd", "47" = "tn", "48" = "tx", "49" = "ut", "50" = "vt", "51" = "va", "53" = "wa", "54" = "wv", "55" = "wi", "56" = "wy")
+lodes_state_names <- c("01" = "Alabama", "02" = "Alaska", "04" = "Arizona", "05" = "Arkansas", "06" = "California", "08" = "Colorado", "09" = "Connecticut", "10" = "Delaware",
+                       "11" = "the District of Columbia", "12" = "Florida", "13" = "Georgia", "15" = "Hawaii", "16" = "Idaho", "17" = "Illinois", "18" = "Indiana", "19" = "Iowa", "20" = "Kansas",
+                       "21" = "Kentucky", "22" = "Louisiana", "23" = "Maine", "24" = "Maryland", "25" = "Massachusetts", "26" = "Michigan", "27" = "Minnesota", "28" = "Mississippi",
+                       "29" = "Missouri", "30" = "Montana", "31" = "Nebraska", "32" = "Nevada", "33" = "New Hampshire", "34" = "New Jersey", "35" = "New Mexico", "36" = "New York",
+                       "37" = "North Carolina", "38" = "North Dakota", "39" = "Ohio", "40" = "Oklahoma", "41" = "Oregon", "42" = "Pennsylvania", "44" = "Rhode Island", "45" = "South Carolina",
+                       "46" = "South Dakota", "47" = "Tennessee", "48" = "Texas", "49" = "Utah", "50" = "Vermont", "51" = "Virginia", "53" = "Washington", "54" = "West Virginia",
+                       "55" = "Wisconsin", "56" = "Wyoming")
 lodes_url <- function(st, kind, year) sprintf("%s/%s/%s/%s_%s_S000_JT00_%d.csv.gz", lodes_base, st, kind, st, kind, as.integer(year))
 lodes_cache_dir <- function() { d <- file.path(data_dir(), "lodes_cache"); dir.create(d, showWarnings = FALSE, recursive = TRUE); d }
 lodes_env <- new.env(); lodes_env$years <- list()
@@ -1378,12 +1413,22 @@ lodes_get <- function(url) {
   request(url) |> req_user_agent(user_agent) |> req_timeout(300) |> req_perform(path = f)
   f
 }
-# One state's jobs and resident workers by block group, or NULL when the Census Bureau has no data for it.
-lodes_state <- function(fips, reader = lodes_read, getter = lodes_get) {
+# The size of a file on the Census Bureau's server in megabytes, from its header, or NA when the server does not say.
+lodes_mb <- function(url) {
+  r <- tryCatch(request(url) |> req_method("HEAD") |> req_user_agent(user_agent) |> req_timeout(15) |> req_error(is_error = function(r) FALSE) |> req_perform(), error = function(e) NULL)
+  n <- if (is.null(r)) NA_real_ else suppressWarnings(as.numeric(resp_header(r, "content-length")))
+  if (length(n) == 1 && is.finite(n)) n / 1e6 else NA_real_
+}
+lodes_wait_text <- function(name, mb) paste0("Downloading the Census jobs files for ", name %||% "this state",
+                                               if (isTRUE(is.finite(mb))) paste0(" (about ", if (mb < 10) format(round(mb, 1), nsmall = 1) else round(mb), " MB)") else "")
+# One state's jobs and resident workers by block group, or NULL when the Census Bureau has no data for it. on_download(state name, megabytes) is called
+# just before a state's files are downloaded, so the app can say what it is waiting for; a state already kept calls nothing.
+lodes_state <- function(fips, reader = lodes_read, getter = lodes_get, on_download = NULL, size = lodes_mb) {
   st <- unname(lodes_states[fips]); if (is.na(st)) return(NULL)
   yr <- lodes_year(st); if (is.na(yr)) return(NULL)
   cache <- file.path(lodes_cache_dir(), sprintf("lodes_%s_%d.rds", st, yr))
   if (file.exists(cache)) { hit <- tryCatch(readRDS(cache), error = function(e) NULL); if (!is.null(hit)) return(hit) }
+  if (is.function(on_download)) on_download(unname(lodes_state_names[fips]), sum(size(lodes_url(st, "wac", yr)), size(lodes_url(st, "rac", yr))))
   f1 <- getter(lodes_url(st, "wac", yr)); on.exit(unlink(f1), add = TRUE); jobs <- reader(f1, "w_geocode")
   f2 <- getter(lodes_url(st, "rac", yr)); on.exit(unlink(f2), add = TRUE); wk <- reader(f2, "h_geocode")
   bg <- union(jobs$bg, wk$bg)
@@ -1413,7 +1458,8 @@ prep_commute <- function(bg, tab, lon, lat, radius_m, crs_m, shape = NULL, faile
   list(has_commute = TRUE, failed = FALSE, unavailable = FALSE, cells = cells[, c("jobs", "workers")], jobs = sum(cells$jobs * share), workers = sum(cells$workers * share),
        n_bg = nrow(cells), years = sort(unique(tab$year)), area_km2 = none$area_km2)
 }
-load_commute <- function(lon, lat, radius_m, crs_m, shape = NULL, lookup = lodes_state) {
+load_commute <- function(lon, lat, radius_m, crs_m, shape = NULL, lookup = NULL, on_download = NULL) {
+  if (is.null(lookup)) lookup <- function(f) lodes_state(f, on_download = on_download)
   center_m <- st_transform(st_sfc(st_point(c(lon, lat)), crs = 4326), crs_m)
   clip <- if (is.null(shape)) st_buffer(center_m, radius_m) else shape
   bb <- st_bbox(st_transform(clip, 4326))
@@ -2013,7 +2059,8 @@ mix_color <- function(col, with, a) { m <- (1 - a) * grDevices::col2rgb(col)[, 1
 # The Street lights map is a night scene in every style: the style's own night colors for the sky and ground, its light ink for the text, and one glow color.
 night_palette <- function(pal, name) {
   n <- get_style(name)$night
-  ink <- if (sum(grDevices::col2rgb(pal$bg)[, 1] * c(0.2126, 0.7152, 0.0722)) / 255 < 0.25) pal$ink else pal$bg
+  lum <- function(x) sum(grDevices::col2rgb(x)[, 1] * c(0.2126, 0.7152, 0.0722)) / 255
+  ink <- if (lum(n$bg) >= 0.5) pal$ink else if (lum(pal$bg) < 0.25) pal$ink else pal$bg       # a white night sheet (Print) keeps the dark ink
   modifyList(pal, list(bg = n$bg, plate = n$plate, ink = ink, muted = mix_color(n$plate, ink, 0.75), faint = mix_color(n$plate, ink, 0.58),
                        ring = mix_color(n$plate, ink, 0.2), glow = n$glow))
 }
@@ -2062,7 +2109,7 @@ map_furniture <- function(center_m, radius_m, pal) {
        annotate("polygon", x = c(ax, ax + hw, ax, ax - hw), y = c(ay + 0.16 * R, ay, ay + 0.055 * R, ay), fill = pal$ink, color = pal$ink, linewidth = 0.2),
        annotate("text", x = ax, y = ay + 0.185 * R, label = "N", hjust = 0.5, vjust = 0, size = label_mm * 1.05, color = pal$ink, family = body_font))
 }
-make_map <- function(lines, place, lon, lat, radius_m, crs_m, label_roads = TRUE, style = "classic", view = "hierarchy", show_local = TRUE, shape = NULL, inside = NULL, detail = "all", center_txt = NULL, units = "km", paths = NULL, note = NULL, relief = FALSE, lights = NULL, nature = NULL, census = NULL, places = NULL, flood = NULL, commute = NULL, transit = NULL) {
+make_map <- function(lines, place, lon, lat, radius_m, crs_m, label_roads = TRUE, style = "classic", view = "hierarchy", show_local = TRUE, shape = NULL, inside = NULL, detail = "all", center_txt = NULL, units = "km", paths = NULL, note = NULL, relief = FALSE, lights = NULL, nature = NULL, census = NULL, places = NULL, flood = NULL, commute = NULL, transit = NULL, title = NULL, show_summary = TRUE) {
   old_u <- unit_env$u; unit_env$u <- as_unit(units); on.exit(unit_env$u <- old_u, add = TRUE)
   pal <- get_style(style); view <- get_view(view)
   if (view == "lights") pal <- night_palette(pal, style)
@@ -2409,7 +2456,7 @@ make_map <- function(lines, place, lon, lat, radius_m, crs_m, label_roads = TRUE
                     if (!is.null(note)) paste0("; ", note) else "")
   composite <- if (is.null(extra)) map_plot else (map_plot / extra) + patchwork::plot_layout(heights = c(1, 0.4))
   composite + patchwork::plot_annotation(
-    title = escape_markup(place), subtitle = vd$subtitle, caption = caption,
+    title = escape_markup(title %||% place), subtitle = if (isTRUE(show_summary)) vd$subtitle else NULL, caption = caption,
     theme = theme(
       plot.title = element_textbox_simple(width = text_box_w, hjust = 0.5, family = head_font, size = 38, color = pal$ink, margin = margin(0, 0, 22, 0)),
       plot.subtitle = element_textbox_simple(width = text_box_w, hjust = 0.5, family = body_font, size = 13, color = pal$muted, lineheight = 1.3, margin = margin(0, 0, 28, 0)),
@@ -2545,6 +2592,39 @@ file_slug <- function(x) {
 fig_alt <- function(place, vd, radius_m) {
   scope <- vd$scope %||% paste0("within ", radius_txt(radius_m), " ", ulab(), " of the center of")
   paste0("Map of the streets ", scope, " ", place, ", ", vd$noun, ". ", vd$subtitle)
+}
+
+# The numbers behind a map, as a table for a spreadsheet: what the map is, the summary line and sources, the figures in the tiles, and the amount in each legend
+# class where the map has one. Lengths and areas are in the unit on screen. Text that a spreadsheet would read as a formula is escaped.
+map_numbers <- function(vd, place, view, units = "km") {
+  old_u <- unit_env$u; unit_env$u <- as_unit(units); on.exit(unit_env$u <- old_u, add = TRUE)
+  view <- get_view(view); rows <- list()
+  add <- function(section, item, value, unit = "") rows[[length(rows) + 1]] <<- data.frame(section = section, item = as.character(item), value = as.character(value), unit = as.character(unit %||% ""), stringsAsFactors = FALSE)
+  add("Map", "Place", place); add("Map", "Map type", views[[view]]); add("Map", "Units", if (ulab() == "mi") "miles" else "kilometers")
+  add("Map", "Summary", vd$subtitle %||% ""); add("Map", "Sources and notes", vd$caption %||% "")
+  for (t in vd$tiles) add("Figures", t$label, t$value, t$note)
+  for (t in vd$net_tiles) add("Street network", t$label, t$value, t$note)
+  cls_names <- function(x) { n <- names(x); if (is.null(n) || all(!nzchar(n))) n <- as.character(vd$levels %||% seq_along(x))[seq_along(x)]; n }
+  if (is.numeric(vd$km_by) && length(vd$km_by)) {
+    area <- identical(view, "nature")
+    v <- if (area) as.numeric(vd$km_by) / uf()^2 else uv(as.numeric(vd$km_by))
+    nm <- cls_names(vd$km_by)
+    for (k in seq_along(v)) add(if (area) "Area by class" else "Street length by class", nm[k], round(v[k], 3), if (area) paste0("square ", if (ulab() == "mi") "miles" else "kilometers") else ulab())
+    if (!area && sum(v) > 0) for (k in seq_along(v)) add("Share of street length", nm[k], round(100 * v[k] / sum(v), 2), "percent")
+  }
+  if (is.numeric(vd$pct) && length(vd$pct) > 1) { nm <- cls_names(vd$pct); for (k in seq_along(vd$pct)) add("Share of the map", nm[k], round(vd$pct[[k]], 2), "percent") }
+  for (f in c("n_lines", "n_stops")) if (is.numeric(vd[[f]]) && length(vd[[f]]) > 1) { nm <- cls_names(vd[[f]]); for (k in seq_along(vd[[f]])) add(if (f == "n_lines") "Transit lines" else "Stops and stations", nm[k], vd[[f]][[k]], "count") }
+  if (is.numeric(vd$jobs)) add("Jobs and workers", "Jobs located inside the map", round(vd$jobs), paste("estimate,", vd$years))
+  if (is.numeric(vd$workers)) add("Jobs and workers", "Employed residents inside the map", round(vd$workers), paste("estimate,", vd$years))
+  out <- do.call(rbind, rows)
+  guard <- function(x) ifelse(grepl("^[=+@\t\r-]", x) & is.na(suppressWarnings(as.numeric(x))), paste0("'", x), x)
+  for (k in c("item", "value", "unit")) out[[k]] <- guard(out[[k]])
+  out
+}
+write_numbers_csv <- function(df, file) {
+  lines <- utils::capture.output(utils::write.csv(df, row.names = FALSE, na = ""))
+  lines[1] <- paste0("\ufeff", lines[1])                                   # the byte order mark lets Excel read accents in place names
+  con <- file(file, open = "w", encoding = "UTF-8"); on.exit(close(con)); writeLines(enc2utf8(lines), con)
 }
 
 # The title is drawn by ggtext, which interprets Markdown and HTML (including <img src=...>, which
@@ -2768,7 +2848,7 @@ html:has(body.cb-gray) { filter: grayscale(1); }
 .find-row .btn { width: auto; flex: none; padding-left: 1.1rem; padding-right: 1.1rem; display: inline-flex; align-items: center; }
 .sidebar .form-control, .sidebar .form-select { min-height: 2.5rem; }
 .find-row label.control-label { position: absolute !important; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
-.style-picker .shiny-options-group { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .5rem; }
+.style-picker .shiny-options-group { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .45rem; }
 .style-picker .form-check, .style-picker .radio { padding: 0; margin: 0; min-height: 0; }
 .style-picker input[type=radio] { position: absolute; opacity: 0; pointer-events: none; }
 .style-picker .shiny-options-group label { display: flex; flex-direction: column; align-items: stretch; width: 100%; height: 100%; margin: 0; padding: .45rem !important; border: 1.5px solid var(--line);
@@ -2875,6 +2955,22 @@ html[data-bs-theme='dark'] #map:empty::before, html[data-bs-theme='dark'] .histo
 .radius-head .shiny-options-group { display: flex; gap: 1rem; }
 .radius-head .form-check-label, .radius-head .radio label { font-size: .88rem; }
 .view-picker .shiny-options-group > div:last-child:nth-child(odd) { grid-column: 1 / -1; }
+.view-picker.grouped .shiny-options-group { display: block; }
+.view-picker .vgroup + .vgroup { margin-top: .8rem; }
+.view-picker .vgroup-h { font-size: .72rem; font-weight: 600; letter-spacing: .05em; text-transform: uppercase; color: var(--bs-secondary-color); margin: 0 0 .35rem .1rem; }
+.view-picker .vgroup-grid { display: grid; grid-template-columns: 1fr 1fr; gap: .5rem; }
+.view-picker .us-tag { display: inline-block; margin-left: .35rem; padding: 0 .35rem; font-size: .66rem; font-weight: 600; line-height: 1.35; vertical-align: .08rem;
+  border: 1px solid var(--line); border-radius: .5rem; color: var(--bs-secondary-color); white-space: nowrap; }
+.view-picker label.no-data { opacity: .55; border-style: dashed; }
+.view-picker label.no-data:has(input:checked) { opacity: 1; }
+.view-avail { margin: .5rem 0 0; }
+.poster-text { margin-top: .8rem; }
+.dl-row { display: flex; flex-wrap: wrap; gap: .5rem; }
+.alt-box { margin-top: .6rem; }
+.alt-box summary { font-size: .86rem; cursor: pointer; }
+.alt-box textarea { width: 100%; font-size: .8rem; line-height: 1.35; margin: .4rem 0; padding: .4rem .5rem; border: 1.5px solid var(--field-line); border-radius: .5rem; background: var(--field); color: var(--bs-body-color); resize: vertical; }
+.saved-row { display: flex; align-items: center; justify-content: space-between; gap: .8rem; padding: .45rem 0; border-top: 1px solid var(--line); }
+.saved-row .saved-what { display: block; font-weight: 600; font-size: .9rem; }
 .sidebar .irs-with-grid, .sidebar .irs { margin-top: -.15rem; }
 .sidebar .form-select { font-size: .92rem; line-height: 1.35; color: var(--bs-body-color); background-color: var(--field); border: 1.5px solid var(--field-line); border-radius: .5rem;
   padding: .45rem 2.2rem .45rem .7rem; min-height: 2.6rem; text-overflow: ellipsis; }
@@ -3028,6 +3124,21 @@ function hlDraw() {
   });
   img.parentNode.appendChild(svg);
 }
+window.omCopy = function (id, btn) {
+  var ta = document.getElementById(id), done = document.getElementById(id + '-done');
+  if (!ta) return;
+  var ok = function () { if (done) { done.textContent = 'Copied.'; setTimeout(function () { done.textContent = ''; }, 2500); } };
+  var old = function () { ta.select(); try { document.execCommand('copy'); ok(); } catch (e) { if (done) done.textContent = 'Select the text and copy it.'; } };
+  if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(ta.value).then(ok, old); else old();
+};
+Shiny.addCustomMessageHandler('viewAvail', function (m) {
+  var off = m.off || [];
+  $('#view input[type=radio]').each(function () {
+    var lab = $(this).closest('label'), no = off.indexOf(this.value) >= 0;
+    lab.toggleClass('no-data', no);
+    if (no) this.setAttribute('aria-describedby', 'view-avail-note'); else this.removeAttribute('aria-describedby');
+  });
+});
 Shiny.addCustomMessageHandler('hl', function (m) { hlLines = (m.lines || []).map(function (l) { return Array.isArray(l) ? l : [l]; }); hlDraw(); });
 $(window).on('resize', hlDraw);
 $(document).on('shiny:value', function (e) { if (e.name === 'map') setTimeout(function () { hlLines = []; $('#map .hl-svg').remove(); }, 0); });
@@ -3072,8 +3183,31 @@ style_choice_names_for <- function(mode = "standard") lapply(names(styles), func
 })
 style_choice_names <- style_choice_names_for("standard")
 
+max_title_chars <- 80
 view_choice_names <- lapply(names(views), function(k)
   tagList(span(class = "vt", views[[k]]), span(class = "vb", view_blurbs[[k]])))
+# The Current maps picker sorts the map types under four short headings, so sixteen choices can be scanned. Each group holds an even number, which keeps the
+# two columns full. The maps that need U.S. government data carry a small "U.S. only" tag.
+view_groups <- list("Streets" = c("hierarchy", "speed", "direction", "blocks", "density", "lights"),
+                    "Getting around" = c("active", "transit", "stops", "parking"),
+                    "Places and people" = c("nature", "food", "census", "homes"),
+                    "Hazards and jobs" = c("flood", "jobs"))
+us_only_views <- c("census", "homes", "flood", "jobs")
+view_label <- function(k) tagList(span(class = "vt", views[[k]], if (k %in% us_only_views) span(class = "us-tag", "U.S. only")), span(class = "vb", view_blurbs[[k]]))
+# The same markup Shiny's radioButtons writes (so its input binding and updateRadioButtons work unchanged), with a labeled group around each heading.
+grouped_view_picker <- function(id, label, selected = "hierarchy") {
+  div(id = id, class = "form-group shiny-input-radiogroup shiny-input-container", role = "radiogroup", `aria-labelledby` = paste0(id, "-label"), style = "width: 100%;",
+      tags$label(class = "control-label", id = paste0(id, "-label"), `for` = id, label),
+      div(class = "shiny-options-group",
+          lapply(seq_along(view_groups), function(i) {
+            hid <- paste0(id, "-group-", i)
+            div(class = "vgroup", role = "group", `aria-labelledby` = hid, div(class = "vgroup-h", id = hid, names(view_groups)[i]),
+                div(class = "vgroup-grid", lapply(view_groups[[i]], function(k)
+                  div(class = "radio", tags$label(tags$input(type = "radio", name = id, value = k, checked = if (identical(k, selected)) "checked"), span(view_label(k)))))))
+          })))
+}
+# A place is taken to be in the United States when its search label ends with the country's name, as Nominatim and Photon write it.
+is_us_label <- function(label) isTRUE(grepl("(^|,)\\s*United States( of America)?\\s*$", as.character(label)[1]))
 
 section <- function(n, title, ...) div(class = "ctl", div(class = "ctl-head", span(class = "step", n), title), ...)
 # File type and resolution side by side. Pictures offer dots per inch; PDF, SVG and EPS have none, so the menu then offers only "Vector" (the server
@@ -3127,7 +3261,7 @@ home_page <- function() {
           p("Every street map hides a pattern. Pick a town and find out which way its streets run, how fast they let you go, and how tightly they pack. Then go back a few thousand years and wander the roads of the ancient world.")),
       div(class = "home-cards",
           pick("go_current", "map-current.svg", "Current maps",
-               "Any town or city on Earth, mapped from its streets today. Choose from eight map types and three looks, then download a print at the size you need.",
+               "Any town or city on Earth, mapped from its streets today. Choose from sixteen map types and four looks, then download a print at the size you need.",
                source_current, "Open current maps"),
           pick("go_history", "map-historical.svg", "Historical maps",
                paste0("The roads of the Roman Empire, the caravan routes of Egypt's Eastern Desert, and the street plans of ", nrow(ancient_sites), " ancient cities, from Babylon to Pompeii."),
@@ -3155,7 +3289,7 @@ help_page <- function() {
               tags$li("Open Current maps in the header."),
               tags$li("Under Choose a place, type a town, a city, or a street address, then press Find."),
               tags$li("Under Shape the map, pick a Map type. Road hierarchy is a good first one."),
-              tags$li("Under Choose a look, pick Classic, Dusk, or Mono."),
+              tags$li("Under Choose a look, pick Classic, Dusk, Mono, or Print. You can also give the poster your own title there."),
               tags$li("Press Draw map. Changing the map type or the look afterward redraws at once from the streets already downloaded."))),
           help_section("Can I type a street address?",
             p("Yes. The same box takes a town, a city, or an address. Suggestions appear as you type. For a U.S. address with a city and state, the Census Bureau address file is asked too, which finds house numbers that general place search often misses.")),
@@ -3189,14 +3323,18 @@ help_page <- function() {
             p("It cuts the streets into blocks between junctions and finds the shortest walk along them from each block to the nearest place to eat or buy food, at about 80 meters a minute, so 400 meters is about five minutes. It counts cafes, restaurants, fast food places, bars, pubs, supermarkets, convenience stores, bakeries, and other food shops that volunteers have mapped, so a place with little mapped looks farther from food than it is. Streets and food places outside the map are not counted, so blocks near the edge can look farther away than they are. Both Parking and Food access ask OpenStreetMap for one more download when chosen, and send only the map's bounding box.")),
           help_section("Where do the Population and Housing maps get their numbers?",
             p("From the 2020 Census, through the U.S. Census Bureau's TIGERweb service, which is asked for the block groups around your map when you choose Population or Housing. A block group holds roughly 600 to 3,000 people, and each one is shaded evenly, so the map shows how a place is laid out and not exactly where each person lives. Housing counts every housing unit, occupied or vacant. The total counts the share of every block group that falls inside the map, so it is an estimate. For a place outside the United States, the map says that no Census data is available.")),
-          help_section("What are the three looks?",
-            p("Classic is warm paper with ink colors. Dusk is a dark navy sheet with bright roads. Mono is plain black and white and prints well on any printer. The look changes colors only, never the data.")),
+          help_section("What are the four looks?",
+            p("Classic is warm paper with ink colors. Dusk is a dark navy sheet with bright roads. Mono is plain black and white and prints well on any printer. Print is a white sheet with Classic's colors and lighter shading, to save ink on a home color printer. The look changes colors only, never the data.")),
+          help_section("Why are some map types dimmed?",
+            p("The map types are grouped under four headings. Population, Housing, Flood zones, and Commuting carry a U.S. only tag because they use U.S. government data. When the place you chose is outside the United States, they are dimmed with a note under the list. You can still pick one, in case a U.S. place was labeled unusually; the map then says there is nothing to show.")),
+          help_section("Can I change the title or hide the summary line?",
+            p("Yes. Under Choose a look, type your own title, or turn off Show the summary line. Both change the map on screen and the download. The source note at the bottom always stays, because the licenses of the map data require credit.")),
           help_section("Why does a place look thin or empty?",
             p("Every map is drawn from what volunteers have mapped in OpenStreetMap, not from measured traffic or an official survey. Some places are mapped in great detail and others barely at all. Speed limits and street lights are tagged unevenly, so those maps say in their caption how much was found.")),
           help_section("What does the Color vision setting do?",
             p("It recolors the whole app and every map for deuteranopia, protanopia, tritanopia, or grayscale. Speed, direction, and nature colors change, and in grayscale lightness alone carries the meaning. Line weights, legends, and labels carry meaning too, so color is never the only clue. Each palette was tested under simulated color vision.")),
           help_section("What is in Settings?",
-            p("Settings, at the right end of the header, holds the choices that apply to the whole app: the Color vision setting, whether places are suggested as you type, whether your choices are remembered on this device, and the download counts.")),
+            p("Settings, at the right end of the header, holds the choices that apply to the whole app: the Color vision setting, whether places are suggested as you type, whether your choices are remembered on this device, the downloads saved on this computer (with a Clear button for each kind), and the download counts.")),
           help_section("What does the Expand button do?",
             p("On Current maps and Historical maps it gives the map the whole window. Press Esc or the same button, now reading Exit expand, to go back."))),
         help_topic("Historical maps",
@@ -3215,13 +3353,15 @@ help_page <- function() {
             p(paste0("A site shows one only where scholars have published an estimate that can be cited, so ", nrow(ancient_estimates), " of the ", nrow(ancient_sites), " sites do. The figure is an estimate, not a count, and studies of the same site often disagree widely, so each is shown with the period it describes and its source. For Angkor the figure covers the whole Greater Angkor Region and not the walled city alone. The full references are in the data folder.")))),
         help_topic("Downloads and sharing",
           help_section("Can I use a dark page?",
-            p("Yes. The Dark button at the right end of the header switches the whole app to a dark page, and the same button then reads Light. The first time you visit, the app follows your computer's setting, and after that it remembers your last choice in this browser. The page theme changes the app only. The Classic, Dusk, and Mono looks still decide the colors of a map, and a saved file never depends on the page theme, only on the look and the file's Color vision menu.")),
+            p("Yes. The Dark button at the right end of the header switches the whole app to a dark page, and the same button then reads Light. The first time you visit, the app follows your computer's setting, and after that it remembers your last choice in this browser. The page theme changes the app only. The Classic, Dusk, Mono, and Print looks still decide the colors of a map, and a saved file never depends on the page theme, only on the look and the file's Color vision menu.")),
           help_section("Can I save a map in a different color vision setting?",
             p("Yes. The Color vision setting in Settings changes how the app and the maps look on your screen. Each Download section has its own menu, Color vision of the file, which starts at Standard. Change it to save a file with the Deuteranopia, Protanopia, Tritanopia, or Grayscale colors, whatever your screen shows.")),
           help_section("Which file type should I pick?", open = TRUE,
             p("PNG, JPEG, and TIFF are pictures, and you choose a resolution of 150, 300, or 600 dots per inch, or Maximum. PDF, SVG, and EPS are vector files that stay sharp at any size, so their Resolution menu offers only Vector. Use PNG for screens and PDF or SVG for print shops and design tools.")),
           help_section("What is Print size?",
             p("The sheet size of the download, from 8 by 10 inches up to 24 by 30. Type and lines scale with the sheet. Very large sizes at high resolution are held to a file size that opens reliably, and the app says so when it does that.")),
+          help_section("Can I get the numbers behind a map?",
+            p("Yes. Next to Download, Numbers (CSV) saves a small spreadsheet file with the place, the map type, the summary line and sources, the figures shown under the map, and the amount in each legend class, in the units on screen. Below it, Alt text for this map holds a description of the map, ready to copy for a post or a document.")),
           help_section("How do I share a map?",
             p("On Current maps, draw the map, then copy the link under Share. Opening it redraws the same place, map type, look, and color vision choice for another person.")),
           help_section("Can I compare places?",
@@ -3276,6 +3416,10 @@ settings_page <- function() {
             input_switch("remember", "Remember my settings on this device", value = FALSE),
             p(class = "fine", "Keeps the place, radius, map type, style, and switches in this browser so they are filled in next time. Nothing is sent anywhere, and the address is never saved. ",
               actionLink("forget", "Forget saved settings"), "."))),
+    div(class = "set-card",
+        h2("Saved downloads"),
+        p(class = "fine", "To draw a place again quickly, the app keeps the streets of the last 40 places and the Census jobs files of each state used by the Commuting map on this computer. Clearing them is safe: anything needed is downloaded again."),
+        uiOutput("saved_data")),
     div(class = "set-card", h2("Download counts"), uiOutput("counts")))
 }
 
@@ -3307,9 +3451,8 @@ ui <- function(request) {
                   div(class = "find-row", textInput("addr", NULL, value = "", width = "100%"), actionButton("find_addr", "Locate")),
                   uiOutput("addr_sugg"), uiOutput("addr_status"))),
       section(2, "Shape the map",
-              div(class = "view-picker",
-                  radioButtons("view", "Map type", choiceNames = view_choice_names, choiceValues = names(views),
-                               selected = "hierarchy", width = "100%")),
+              div(class = "view-picker grouped", grouped_view_picker("view", "Map type", "hierarchy")),
+              uiOutput("view_avail"),
               div(class = "area-picker",
                   radioButtons("area", "Area", choices = c("Circle, city limits outlined" = "dim", "City limits only" = "city", "Circle only" = "circle"), selected = "dim", width = "100%")),
               div(class = "radius-head", span(class = "radius-title", "Units"),
@@ -3327,7 +3470,11 @@ ui <- function(request) {
       section(3, "Choose a look",
               div(class = "style-picker",
                   radioButtons("style", NULL, choiceNames = style_choice_names, choiceValues = names(styles),
-                               selected = "classic", inline = TRUE, width = "100%"))),
+                               selected = "classic", inline = TRUE, width = "100%")),
+              div(class = "poster-text",
+                  textInput("poster_title", "Title", placeholder = "The place name", width = "100%"),
+                  input_switch("show_summary", "Show the summary line", value = TRUE),
+                  p(class = "fine", "The source note at the bottom always stays, because the map data's licenses require credit."))),
       div(class = "draw-row",
           actionButton("draw", "Draw map", icon = icon("map"), class = "btn-primary"),
           actionButton("reset", "Reset options", icon = icon("rotate-left"), class = "btn-outline-secondary")),
@@ -3336,8 +3483,11 @@ ui <- function(request) {
         div(class = "ctl", style = "margin-top: 1.1rem;",
             div(class = "ctl-head", span(class = "step", 4), "Download"),
             download_selects("format", "res", div(class = "span-2", selectInput("print_size", "Print size", choices = print_size_labels, selected = "8x10", selectize = FALSE)), "dl_cvd"),
-            downloadButton("download", "Download", class = "btn-outline-primary"),
-            uiOutput("print_note")),
+            div(class = "dl-row",
+                downloadButton("download", "Download", class = "btn-outline-primary"),
+                downloadButton("download_csv", "Numbers (CSV)", class = "btn-outline-secondary")),
+            uiOutput("print_note"),
+            uiOutput("alt_box")),
         div(class = "ctl", div(class = "ctl-head", span(class = "step", 5), "Share"), uiOutput("share_box"))),
       accordion(open = FALSE, class = "more-panels",
         accordion_panel("Explore this map",
@@ -4127,6 +4277,15 @@ server <- function(input, output, session) {
 
   # The chosen place, shown as soon as there is one. Several matches (from typing a name and clicking Find) are offered as a short list to choose from;
   # one match, or a suggestion that was clicked, needs no list.
+  # The maps that use U.S. government data have nothing to show for a place elsewhere. They are dimmed with a reason once a place is chosen, and stay
+  # clickable in case a U.S. place was labeled unusually.
+  place_is_us <- reactive({ p <- tryCatch(places(), error = function(e) NULL); if (is.null(p) || nrow(p) == 0) NA else is_us_label(p$label[selected()]) })
+  observe(session$sendCustomMessage("viewAvail", list(off = if (isFALSE(place_is_us())) as.list(us_only_views) else list())))
+  output$view_avail <- renderUI({
+    if (!isFALSE(place_is_us())) return(NULL)
+    p(class = "fine view-avail", id = "view-avail-note", role = "status",
+      "Population, Housing, Flood zones, and Commuting use U.S. government data, so they have nothing to show for this place.")
+  })
   output$place_card <- renderUI({
     p <- places(); req(p)
     i <- selected()
@@ -4137,7 +4296,7 @@ server <- function(input, output, session) {
         if (isTRUE(input$use_addr) && !isTRUE(input$area == "city") && nzchar(trimws(input$addr %||% "")))
           div(class = "place-addr", span("Map centered on "), strong(str_trunc(trimws(input$addr), 70)), actionLink("clear_addr", "Use the middle of the place instead")),
         if (nrow(p) > 1)
-          selectInput("choice", "Not the right one? Other matches", choices = setNames(seq_len(nrow(p)), str_trunc(p$label, 60)), selected = isolate(restore$pending$c), selectize = FALSE, width = "100%"))
+          selectInput("choice", "Not the right one? Other matches", choices = setNames(seq_len(nrow(p)), str_trunc(p$label, 60)), selected = isolate(restore$pending$c) %||% as.character(i), selectize = FALSE, width = "100%"))
   })
   observeEvent(places(), {
     pa <- pending_addr(); p <- places(); if (is.null(pa) || is.null(p)) return()
@@ -4246,6 +4405,7 @@ server <- function(input, output, session) {
     updateRadioButtons(session, "area", selected = "dim"); updateRadioButtons(session, "style", selected = "classic")
     for (k in c("locals", "all_streets", "use_addr", "inspect", "relief")) bslib::update_switch(k, value = FALSE)
     bslib::update_switch("labels", value = TRUE); updateTextInput(session, "addr", value = "")
+    updateTextInput(session, "poster_title", value = ""); bslib::update_switch("show_summary", value = TRUE)
     unit_prev("km"); apply_plan(current_plan(), NULL, "km")
   })
 
@@ -4631,18 +4791,24 @@ server <- function(input, output, session) {
     g <- geo(); req(identical(get_view(input$view), "jobs"))
     key <- paste(g$lon, g$lat, g$radius_m, if (is.null(g$shape)) "circle" else round(as.numeric(st_area(g$shape))))
     if (!identical(key, commute_cache$key)) {
-      val <- withProgress(message = "Loading Census jobs data (the first time for a state can take a minute)", value = 0.5, load_commute(g$lon, g$lat, g$radius_m, g$crs_m, g$shape))
+      val <- withProgress(message = "Loading Census jobs data", value = 0.3,
+                          load_commute(g$lon, g$lat, g$radius_m, g$crs_m, g$shape, on_download = function(name, mb) setProgress(0.5, message = lodes_wait_text(name, mb),
+                                       detail = "This happens once per state. Later places in the state load at once.")))
       if (isTRUE(val$failed)) return(val)
       commute_cache$key <- key; commute_cache$value <- val
     }
     commute_cache$value
   })
   active_commute <- function() if (identical(get_view(input$view), "jobs")) commute_data() else NULL
+  # The poster's title: the place unless the person typed their own (kept short so it fits on one or two lines).
+  poster_title <- reactive({ t <- trimws(gsub("[\r\n\t]+", " ", input$poster_title %||% "")); if (nzchar(t)) substr(t, 1, max_title_chars) else NULL })
+  show_summary <- reactive(!isFALSE(input$show_summary))
   build_for <- function(style) {
     g <- geo(); pth <- active_paths(); lgt <- active_lights(); nat <- active_nature(); cen <- active_census(); plc <- active_places(); fld <- active_flood(); com <- active_commute(); trn <- active_transit()
     make_map(g$lines, g$place, g$lon, g$lat, g$radius_m, g$crs_m, label_roads = isTRUE(input$labels), style = style, view = input$view, units = as_unit(input$units),
              show_local = isTRUE(input$locals), shape = g$shape, inside = g$inside, detail = g$detail, center_txt = g$center_txt, paths = pth,
-             relief = isTRUE(input$relief), lights = lgt, nature = nat, census = cen, places = plc, flood = fld, commute = com, transit = trn)
+             relief = isTRUE(input$relief), lights = lgt, nature = nat, census = cen, places = plc, flood = fld, commute = com, transit = trn,
+             title = poster_title(), show_summary = show_summary())
   }
   built <- reactive(build_for(sid()))
   dl_style <- reactive(style_key(input$style, input$dl_cvd %||% "standard"))      # the file's own color vision, Standard unless the person changes it
@@ -4748,7 +4914,7 @@ server <- function(input, output, session) {
     content = function(file) {
       fmt <- if (isTRUE(input$format %in% export_formats)) input$format else "png"
       g <- geo()
-      cached <- file.path(export_dir(), paste0(export_key(g$place, g$lon, g$lat, g$radius_m, g$shape, g$inside, input$view, dl_style(), print_key(),
+      cached <- file.path(export_dir(), paste0(export_key(g$place, poster_title(), show_summary(), g$lon, g$lat, g$radius_m, g$shape, g$inside, input$view, dl_style(), print_key(),
                                                           isTRUE(input$locals), isTRUE(input$labels), g$detail, g$center_txt, as_unit(input$units), fmt, isTRUE(input$relief), if (fmt %in% raster_formats) res_pick(input$res) else "vector", "v6"), ".", format_ext[[fmt]]))
       if (!file.exists(cached)) {
         tmp <- tempfile(tmpdir = export_dir(), fileext = paste0(".", format_ext[[fmt]]))
@@ -4760,6 +4926,37 @@ server <- function(input, output, session) {
       counts_tick(counts_tick() + 1)
     }
   )
+
+  # Saved downloads in Settings: read again each time the page is opened, and after each clear.
+  saved_tick <- reactiveVal(0)
+  output$saved_data <- renderUI({
+    saved_tick(); input$page      # read again each time Settings is opened
+    sd <- saved_data_summary(); n <- function(x, one, many) paste(format(x, big.mark = ","), if (x == 1) one else many)
+    tagList(
+      div(class = "saved-row", div(span(class = "saved-what", "Street downloads"), span(class = "fine", if (sd$roads$n == 0) "None saved" else paste0(n(sd$roads$n, "place", "places"), ", ", fmt_mb(sd$roads$mb)))),
+          actionButton("clear_roads", "Clear", class = "btn-sm btn-outline-secondary", disabled = if (sd$roads$n == 0) NA)),
+      div(class = "saved-row", div(span(class = "saved-what", "Census jobs files"), span(class = "fine", if (sd$jobs$n == 0) "None saved" else paste0(paste(sd$jobs$states, collapse = ", "), ", ", fmt_mb(sd$jobs$mb)))),
+          actionButton("clear_jobs", "Clear", class = "btn-sm btn-outline-secondary", disabled = if (sd$jobs$n == 0) NA)),
+      p(class = "fine", "Kept in ", tags$code(sd$dir), "."))
+  })
+  observeEvent(input$clear_roads, { k <- clear_saved_data("roads"); saved_tick(saved_tick() + 1); showNotification(paste0("Cleared ", k, " saved street ", if (k == 1) "download." else "downloads."), type = "message") })
+  observeEvent(input$clear_jobs, { k <- clear_saved_data("jobs"); commute_cache$key <- NULL; saved_tick(saved_tick() + 1); showNotification(paste0("Cleared the Census jobs files for ", k, if (k == 1) " state." else " states."), type = "message") })
+
+  output$download_csv <- downloadHandler(
+    filename = function() { g <- tryCatch(geo(), error = function(e) NULL); paste0("overmaps_", get_view(input$view), "_", file_slug(g$place), "_numbers_", format(Sys.Date(), "%Y%m%d"), ".csv") },
+    content = function(file) { g <- geo(); write_numbers_csv(map_numbers(vdata(), g$place, input$view, as_unit(input$units)), file) }
+  )
+  # Alt text for posting the picture: the same description the map on screen carries, ready to copy.
+  output$alt_box <- renderUI({
+    g <- geo(); vd <- vdata()
+    old_u <- unit_env$u; unit_env$u <- as_unit(input$units); on.exit(unit_env$u <- old_u, add = TRUE)
+    txt <- fig_alt(poster_title() %||% g$place, vd, g$radius_m)
+    tags$details(class = "alt-box",
+      tags$summary("Alt text for this map"),
+      tags$textarea(id = "alt_text", rows = 5, readonly = NA, `aria-label` = "Alt text for this map", txt),
+      div(class = "dl-row", tags$button(type = "button", class = "btn btn-sm btn-outline-secondary", onclick = "omCopy('alt_text', this)", icon("copy"), " Copy alt text"),
+          span(id = "alt_text-done", class = "fine", role = "status", `aria-live` = "polite")))
+  })
 
   # Download counts: refreshed after this session's downloads and whenever the log file changes (other sessions, other users).
   counts_tick <- reactiveVal(0)
