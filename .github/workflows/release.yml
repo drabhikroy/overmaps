@@ -46,7 +46,7 @@ jobs:
           cd build && zip -qr ../overmaps.zip overmaps
 
       - name: Publish the release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           name: Overmaps ${{ steps.version.outputs.number }}
           body_path: release-notes.md
