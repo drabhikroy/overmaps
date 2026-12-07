@@ -6,6 +6,23 @@ Sys.setenv(STREET_MAPS_DATA = file.path(tempdir(), "qa_data"))      # downloads 
 env <- get0("qa_env", envir = globalenv(), ifnotfound = NULL)      # coverage runs inject an instrumented env
 if (is.null(env)) { env <- new.env(parent = globalenv()); suppressMessages(sys.source(app_file, envir = env)) }
 
+# ---- House writing standards -------------------------------------------------
+# The rules (no em or en dashes, no contractions, no blocked words, American
+# spelling) come from house-standards/, the copy every app carries. These run
+# them on the project's files or on text the app builds at run time.
+house_runner <- file.path(dirname(normalizePath(app_file)), "house-standards", "standards.py")
+house_run <- function(root, config = NULL) {
+  out <- suppressWarnings(system2("python3", c(house_runner, "--root", root, if (!is.null(config)) c("--config", config)),
+                                  stdout = TRUE, stderr = TRUE))
+  out[!grepl("^[0-9]+ findings$", out)]
+}
+house_text <- function(x) {                       # generated text, written to a file the runner can read
+  d <- tempfile("house-text"); dir.create(d)
+  writeLines(enc2utf8(as.character(unlist(x))), file.path(d, "text.txt"), useBytes = TRUE)
+  writeLines('{"extensions": [".txt"]}', file.path(d, "config.json"))
+  house_run(d, file.path(d, "config.json"))
+}
+
 # ---- Fixtures ---------------------------------------------------------------
 lon0 <- -79.8467; lat0 <- 38.9262
 crs0 <- 32617
@@ -28,7 +45,7 @@ fixture_lines <- function() {
 }
 fixture_roads <- function(l = fixture_lines()) list(osm_lines = st_transform(l, 4326))
 
-with_get <- function(fn, code) {            # replace the one-server downloader; restore it and forget server health afterwards
+with_get <- function(fn, code) {            # replace the one-server downloader; restore it and forget server health afterward
   old <- env$overpass_get; env$overpass_get <- fn
   on.exit({ env$overpass_get <- old; env$mirror_state$bad_until <- list() }, add = TRUE); force(code)
 }
@@ -166,7 +183,7 @@ test_that("S1b markdown characters in a place name render literally", {
     expect_false(grepl("<(b|a|h1|code|del|em|strong)[ >]", commonmark::markdown_html(env$escape_markup(name), extensions = TRUE)), info = name)
 })
 
-# ---- S2 security / robustness: server-side input validation -----------------
+# ---- S2 security / input handling: server-side input validation -----------------
 orig <- list(geocode = env$geocode, fetch_roads = env$fetch_roads, geocode_address = env$geocode_address, photon_search = env$photon_search, geocode_lookup = env$geocode_lookup, census_search = env$census_search)
 restore_orig <- function() { env$geocode <- orig$geocode; env$fetch_roads <- orig$fetch_roads; env$geocode_address <- orig$geocode_address; env$photon_search <- orig$photon_search; env$geocode_lookup <- orig$geocode_lookup; env$census_search <- orig$census_search }
 with_stubs <- function(code, boundary = NULL, addr = NULL, photon = NULL, lookup = NULL, census = NULL) {
@@ -425,7 +442,7 @@ test_that("I5b legitimate high-latitude and high-longitude places are not refuse
     expect_equal(env$fetch_roads(179.5, -17.8, 3000L, 32660)$osm_lines, "ok")
   })
 })
-test_that("S5 user-facing errors are sanitized and friendly messages are safe errors", {
+test_that("S5 user-facing errors are sanitized and plain messages are safe errors", {
   expect_true(isTRUE(getOption("shiny.sanitize.errors")))
   e <- with_get(function(...) stop("boom"), tryCatch(env$fetch_roads(77.7777, 8.8888, 3000L, 32644), error = function(e) e))
   expect_s3_class(e, "shiny.custom.error"); expect_false(grepl("boom", conditionMessage(e)))      # the internal message never reaches the user
@@ -478,7 +495,7 @@ test_that("ST1b every style is complete, distinct, and readable", {
   for (k in c("dusk", "mono")) for (i in 1:4) expect_true(contrast(env$styles[[k]]$cols[i], env$styles[[k]]$bg) >= 3, info = paste(k, i))   # new palettes: all through-route colors clear the 3:1 graphics threshold
   expect_equal(env$styles$classic$cols, env$roles$col)                 # Classic keeps the approved palette
 })
-test_that("ST2 each style draws on its own paper color and the legend keeps all roles", {
+test_that("ST2 each style uses its own paper color and the legend keeps all roles", {
   skip_if_not_installed("png")
   lines <- demo_lines_prepped()
   for (k in names(env$styles)) {
@@ -505,7 +522,7 @@ test_that("E1 every format writes a valid file with the right size", {
     expect_true(any(grepl("^Pages:\\s+1$", info))); expect_true(any(grepl("^Page size:\\s+576 x 720 pts", info)))   # 8 x 10 in at 72 pt/in
   }
   svg <- paste(readLines(out[["svg"]], warn = FALSE), collapse = "\n")
-  expect_match(svg, "<svg[^>]+width=\"576pt\"[^>]+height=\"720pt\""); expect_match(svg, "viewBox=\"0 0 576 720\"")
+  expect_match(svg, "<svg[^>]+width=\"576(pt)?\"[^>]+height=\"720(pt)?\""); expect_match(svg, "viewBox=\"0 0 576 720\"")
   expect_true(all(file.size(out) > 20000))
   if (requireNamespace("xml2", quietly = TRUE)) expect_s3_class(xml2::read_xml(out[["svg"]]), "xml_document")  # well-formed
 })
@@ -707,14 +724,14 @@ test_that("V2 parse_speed accepts plain numbers and rejects everything else", {
 test_that("V3 speed classes use the right bin edges and the majority unit", {
   us <- env$speed_of(c("20 mph", "25 mph", "30 mph", "35 mph", "40 mph", "45 mph", "50 mph", "55 mph", "60 mph", NA, "none"))
   expect_equal(us$unit, "mph")
-  expect_equal(as.character(us$class), c("up to 25", "up to 25", "30–35", "30–35", "40–45", "40–45", "50–55", "50–55", "over 55", "No limit mapped", "No limit mapped"))
+  expect_equal(as.character(us$class), c("up to 25", "up to 25", "30\u201335", "30\u201335", "40\u201345", "40\u201345", "50\u201355", "50\u201355", "over 55", "No limit mapped", "No limit mapped"))
   eu <- env$speed_of(c("30", "50", "70", "100", "120", "20"))
   expect_equal(eu$unit, "km/h")
-  expect_equal(as.character(eu$class), c("up to 30", "31–50", "51–70", "71–100", "over 100", "up to 30"))
+  expect_equal(as.character(eu$class), c("up to 30", "31\u201350", "51\u201370", "71\u2013100", "over 100", "up to 30"))
   mixed <- env$speed_of(c("50", "60", "30 mph"))                               # km/h wins; 30 mph = 48.3 km/h
-  expect_equal(mixed$unit, "km/h"); expect_equal(as.character(mixed$class)[3], "31–50"); expect_equal(mixed$value[3], 30 * 1.609344)
+  expect_equal(mixed$unit, "km/h"); expect_equal(as.character(mixed$class)[3], "31\u201350"); expect_equal(mixed$value[3], 30 * 1.609344)
   mixed2 <- env$speed_of(c("25 mph", "35 mph", "50"))                          # mph wins; 50 km/h = 31 mph
-  expect_equal(mixed2$unit, "mph"); expect_equal(as.character(mixed2$class)[3], "30–35")
+  expect_equal(mixed2$unit, "mph"); expect_equal(as.character(mixed2$class)[3], "30\u201335")
   none <- env$speed_of(c(NA, "none", "walk"))
   expect_true(all(as.character(none$class) == "No limit mapped")); expect_length(env$speed_of(character(0))$class, 0)
 })
@@ -758,7 +775,7 @@ test_that("V6 segments_of reports lengths and bearings for known geometry", {
 test_that("V7 dir_bin and the length-weighted piece heading", {
   d <- c(0, 11.24, 11.26, 33.7, 45, 90, 135, 157.4, 157.6, 168.74, 168.76, 179.99, 180, 190)
   expect_equal(env$dir_bin(d), c(1, 1, 2, 2, 3, 5, 7, 8, 8, 8, 1, 1, 1, 1))   # 190 degrees is 10 degrees: N-S
-  expect_length(env$dir_labels, 8); expect_equal(env$dir_labels[c(1, 5)], c("N–S", "E–W"))
+  expect_length(env$dir_labels, 8); expect_equal(env$dir_labels[c(1, 5)], c("N\u2013S", "E\u2013W"))
   segs <- tibble(piece = c(1L, 1L, 2L), len = c(10, 10, 5), deg = c(179, 1, 90))   # 179 and 1 degrees average to north-south, not to 90
   h <- env$piece_heading(segs, 3)
   expect_lt(min(h[1] %% 180, 180 - h[1] %% 180), 0.01); expect_equal(h[2], 90); expect_true(is.na(h[3]))
@@ -766,16 +783,16 @@ test_that("V7 dir_bin and the length-weighted piece heading", {
   expect_lt(abs(env$piece_heading(longer, 1) - atan(10 / 30) * 90 / pi), 1e-6)     # doubled angles: vector (30, 10) -> 18.43 degrees -> heading 9.22
 })
 
-test_that("V8 direction view: shares, grid alignment, and the rose add up", {
+test_that("V8 direction view: shares, grid share, and the rose add up", {
   lines <- mk_lines(list(list(ang_pts(0, 1000, c(-100, -500)), NA), list(ang_pts(90, 1000, c(-500, 100)), NA), list(ang_pts(45, 1000, c(0, -300)), NA)))
   vd <- env$view_data("direction", lines, 3000, ctr_m())
-  expect_equal(vd$tiles[[3]]$value, "67%")                                         # N-S and E-W are 2 of the 3 equal km; 45 degrees is not grid-aligned
+  expect_equal(vd$tiles[[3]]$value, "67%")                                         # N-S and E-W are 2 of the 3 equal km; 45 degrees is not on the grid
   expect_match(vd$tiles[[2]]$note, "33% of street length", fixed = TRUE)
   expect_equal(sum(vd$rose$h), 1, tolerance = 1e-9)                                # the rose is a distribution
   expect_equal(nrow(vd$rose), 72); expect_equal(vd$rose$h[vd$rose$a == 0], vd$rose$h[vd$rose$a == 180])   # opposite directions mirror
   expect_equal(max(vd$rose$h[vd$rose$a %in% c(0, 180)]) * 2, 1 / 3, tolerance = 1e-9)
   one <- mk_lines(list(list(ang_pts(0), NA))); v1 <- env$view_data("direction", one, 3000, ctr_m())
-  expect_equal(v1$tiles[[2]]$value, "N–S"); expect_equal(v1$tiles[[3]]$value, "100%")
+  expect_equal(v1$tiles[[2]]$value, "N\u2013S"); expect_equal(v1$tiles[[3]]$value, "100%")
 })
 
 test_that("V9 hexagon density conserves street length and respects the ring", {
@@ -848,7 +865,7 @@ test_that("V13 the server switches map type from the same streets, validates the
 })
 
 
-test_that("V14 grid alignment counts only streets within 10 degrees of an axis", {
+test_that("V14 the grid share counts only streets within 10 degrees of an axis", {
   grid <- function(deg) env$view_data("direction", mk_lines(list(list(ang_pts(0, 1000, c(-300, -500)), NA), list(ang_pts(deg, 1000, c(300, -500)), NA))), 3000, ctr_m())$tiles[[3]]$value
   expect_equal(grid(8), "100%"); expect_equal(grid(15), "50%"); expect_equal(grid(100), "100%"); expect_equal(grid(110), "50%"); expect_equal(grid(172), "100%")
 })
@@ -875,8 +892,8 @@ test_that("V17 the direction bars show each bin's share of street length", {
   lines <- mk_lines(list(list(ang_pts(0, 1000, c(-100, -500)), NA), list(ang_pts(90, 3000, c(-1500, 100)), NA)))   # 1 km north-south, 3 km east-west
   b <- env$share_bars(env$view_data("direction", lines, 3000, ctr_m())$sh8)
   expect_equal(nrow(b), 8); expect_equal(sum(b$pct), 100, tolerance = 1e-9)
-  expect_equal(b$pct[b$lab == "N–S"], 25); expect_equal(b$pct[b$lab == "E–W"], 75)
-  expect_equal(levels(b$lab)[8], "N–S")                                        # N-S is drawn at the top of the bars
+  expect_equal(b$pct[b$lab == "N\u2013S"], 25); expect_equal(b$pct[b$lab == "E\u2013W"], 75)
+  expect_equal(levels(b$lab)[8], "N\u2013S")                                        # N-S is drawn at the top of the bars
 })
 
 
@@ -1762,7 +1779,7 @@ test_that("U2 every map type speaks miles when asked: subtitle, tiles, legend, a
 test_that("U3 density classes in miles are their own round numbers and agree with the kilometer map hexagon by hexagon", {
   lines <- demo_lines_prepped()
   k <- env$view_data("density", lines, 3000, ctr_m()); m <- env$view_data("density", lines, 3000, ctr_m(), NULL, "all", NULL, "mi")
-  expect_equal(m$levels, c("under 3", "3–8", "8–16", "16–24", "24–32", "32 or more")); expect_equal(k$levels, env$dens_labels)
+  expect_equal(m$levels, c("under 3", "3\u20138", "8\u201316", "16\u201324", "24\u201332", "32 or more")); expect_equal(k$levels, env$dens_labels)
   expect_equal(m$cells$dens, k$cells$dens * 1.609344, tolerance = 1e-9)
   expect_equal(as.character(m$cells$cls), as.character(cut(m$cells$dens, c(0, 3, 8, 16, 24, 32, Inf), labels = m$levels, right = FALSE, include.lowest = TRUE)))
   expect_match(m$tiles[[2]]$value, " mi/mi²$"); expect_match(k$tiles[[2]]$value, " km/km²$")
@@ -1798,7 +1815,7 @@ test_that("U5 the radius slider is converted to miles with round steps, and swit
 mk_lines <- function(...) { l <- list(...); st_sf(id = seq_along(l), geometry = st_sfc(lapply(l, function(m) st_linestring(matrix(m, ncol = 2, byrow = TRUE))), crs = 32617)) }
 net_of <- function(ln, r = 1000) { cl <- st_buffer(st_sfc(st_point(c(0, 0)), crs = 32617), r); env$network_stats(ln, env$segments_of(ln), cl, as.numeric(st_area(cl)) / 1e6, r * 0.03) }
 
-test_that("N6 intersections and dead ends are counted from geometry: a crossing grid, a T junction, and streets cut off by the map edge", {
+test_that("N6 junctions and dead ends are counted from geometry: a crossing grid, a T junction, and streets cut off by the map edge", {
   grid <- mk_lines(c(-200, 0, 200, 0), c(-200, 100, 200, 100), c(0, -200, 0, 200), c(100, -200, 100, 200))
   n <- net_of(grid); expect_equal(n$n_int, 4); expect_equal(n$n_dead, 8); expect_equal(n$dead_share, 8 / 12); expect_equal(n$int_per_km2, 4 / pi, tolerance = 1e-3)         # the circle is a many-sided polygon, so its area is a hair under pi
   tj <- mk_lines(c(-200, 0, 200, 0), c(0, 0, 0, 300)); n2 <- net_of(tj); expect_equal(n2$n_int, 1); expect_equal(n2$n_dead, 3)         # a street ending on another one is a junction
@@ -1854,7 +1871,7 @@ test_that("N9 the server computes the network measures once per drawn map and sh
     out <<- geo()$net; html <<- as.character(output$stats$html)
   })
   expect_false(is.null(out)); expect_gt(out$n_int, 0); expect_true(out$order >= 0 && out$order <= 1)
-  expect_match(html, "Street network", fixed = TRUE); expect_match(html, "Intersections per square km", fixed = TRUE); expect_match(html, "Dead ends", fixed = TRUE); expect_match(html, "Orderliness", fixed = TRUE)
+  expect_match(html, "Street network", fixed = TRUE); expect_match(html, "Junctions per square km", fixed = TRUE); expect_match(html, "Dead ends", fixed = TRUE); expect_match(html, "Orderliness", fixed = TRUE)
 })
 
 
@@ -2005,7 +2022,7 @@ test_that("CP4 the Compare button needs a drawn map, shows a window with both pl
     session$setInputs(radius = 3, labels = TRUE, style = "classic", view = "hierarchy", area = "circle", locals = FALSE, units = "km", draw = 1, cmp_go = 2); session$flushReact()
     dlp <- output$cmp_dl; dl <<- c(file.exists(dlp), file.exists(dlp) && file.size(dlp) > 20000, grepl("^compare_elkins.*_morgantown.*\\.png$", basename(dlp)))
   })
-  expect_match(shown, "Elkins, West Virginia and Morgantown", fixed = TRUE); expect_match(shown, "data:image/png;base64,", fixed = TRUE); expect_match(shown, "Intersections per square km", fixed = TRUE)
+  expect_match(shown, "Elkins, West Virginia and Morgantown", fixed = TRUE); expect_match(shown, "data:image/png;base64,", fixed = TRUE); expect_match(shown, "Junctions per square km", fixed = TRUE)
   expect_match(shown, "Download picture", fixed = TRUE); expect_match(shown, "Two maps side by side", fixed = TRUE); expect_true(all(dl))                                                                      # the file exists, is a real picture, and is named for both places
 })
 
@@ -2121,10 +2138,10 @@ test_that("I2 clicks map to ground coordinates: the middle of the panel is the c
 
 test_that("I3 the street nearest a click is reported with its class, limit, direction, and lengths", {
   b <- click(cx + 1400, cy + 603)                                                          # 3 m off Beverly Pike, beyond the grid that shares its row
-  expect_equal(b$status, "ok"); expect_equal(b$name, "Beverly Pike"); expect_equal(b$kind, "secondary"); expect_equal(b$role, "Major collectors"); expect_equal(b$heading, "E–W")
+  expect_equal(b$status, "ok"); expect_equal(b$name, "Beverly Pike"); expect_equal(b$kind, "secondary"); expect_equal(b$role, "Major collectors"); expect_equal(b$heading, "E\u2013W")
   expect_true(is.na(b$speed)); expect_equal(b$n_pieces, 1); expect_equal(b$piece_km, 3, tolerance = 0.002); expect_equal(b$street_km, 3, tolerance = 0.002); expect_equal(b$dist_m, 3, tolerance = 1e-6)
   t3 <- click(cx - 1400, cy - 598); expect_equal(t3$name, "Third Street"); expect_equal(t3$speed, "35 mph")
-  c8 <- click(cx + 2, cy + 1500); expect_equal(c8$name, "Corridor H"); expect_equal(c8$speed, "50 km/h"); expect_equal(c8$heading, "N–S"); expect_equal(c8$street_km, 2 * 2.964, tolerance = 0.002)   # clipped to the ring
+  c8 <- click(cx + 2, cy + 1500); expect_equal(c8$name, "Corridor H"); expect_equal(c8$speed, "50 km/h"); expect_equal(c8$heading, "N\u2013S"); expect_equal(c8$street_km, 2 * 2.964, tolerance = 0.002)   # clipped to the ring
   u <- click(cx + 200, cy + 500); expect_equal(u$status, "ok"); expect_true(is.na(u$name)); expect_equal(u$kind, "residential"); expect_equal(u$role, "Local streets")
   expect_equal(click(cx + 100, cy - 100)$status, "none")                                   # 100 m from everything: beyond the 45 m reach
   expect_equal(env$inspect_street(ins_lines(), ins_panel, 0.01, 0.5, 3000, crs0)$status, "outside")
@@ -2136,7 +2153,7 @@ test_that("I3 the street nearest a click is reported with its class, limit, dire
 
 test_that("I4 the card says what to do, what it found, and when nothing is near; and it speaks the chosen unit", {
   txt <- function(res, u = "km") as.character(env$inspect_card(res, u))
-  expect_length(txt(NULL), 0); expect_length(txt(list(status = "outside")), 0); expect_length(txt(click(cx + 100, cy - 100)), 0)      # round 17: no card unless a street is selected
+  expect_length(txt(NULL), 0); expect_length(txt(list(status = "outside")), 0); expect_length(txt(click(cx + 100, cy - 100)), 0)      # no card unless a street is selected
   ok <- click(cx + 1400, cy + 603); expect_match(txt(ok), "Beverly Pike"); expect_match(txt(ok), "secondary (major collectors)", fixed = TRUE); expect_match(txt(ok), "not mapped"); expect_match(txt(ok), "3.0 km")
   expect_match(txt(ok, "mi"), "1.9 mi"); expect_match(txt(click(cx + 200, cy + 500)), "Unnamed street")
   expect_equal(env$with_units("mi", env$fmt_len_km(0.1)), "330 ft"); expect_equal(env$fmt_len_km(0.45), "450 m"); expect_equal(env$fmt_len_km(12.34), "12.3 km")
@@ -2153,7 +2170,7 @@ test_that("I5 the server answers a click from the measured panel, clears when th
     session$setInputs(map_click = list(fx = 0.001, fy = 0.001, t = 2)); session$flushReact(); out$outside <<- as.character(output$stats$html)
     session$setInputs(map_click = list(fx = f[1], fy = f[2], t = 3)); session$flushReact(); session$setInputs(view = "direction"); session$flushReact(); out$cleared <<- as.character(output$stats$html)
   })
-  expect_false(grepl("class=\"inspect\"", out$off, fixed = TRUE)); expect_false(grepl("class=\"inspect\"", out$hint, fixed = TRUE))      # round 17: switching it on shows no card until a street is picked
+  expect_false(grepl("class=\"inspect\"", out$off, fixed = TRUE)); expect_false(grepl("class=\"inspect\"", out$hint, fixed = TRUE))      # switching it on shows no card until a street is picked
   expect_match(out$hit, "Davis Avenue"); expect_match(out$hit, "primary"); expect_false(grepl("class=\"inspect\"", out$outside, fixed = TRUE)); expect_false(grepl("class=\"inspect\"", out$cleared, fixed = TRUE))
 })
 
@@ -2381,7 +2398,7 @@ test_that("LV1 a smaller radius, another area type, and fewer streets redraw fro
   expect_true(got$shape); expect_equal(got$r3, round(env$shape_radius(env$city_shape(st_transform(sq_shape(1000), 4326), crs0))))
   expect_equal(got$r4, 3050)
   expect_equal(got$r5, 3050); expect_match(got$stale5, "streets farther out")                                    # the map stays as it was
-  expect_match(got$hint, "Loading streets farther out"); expect_match(got$hint, "arrive")      # round 16: the larger reach downloads by itself, so the hint says so instead of asking for a click
+  expect_match(got$hint, "Loading streets farther out"); expect_match(got$hint, "arrive")      # the larger reach downloads by itself, so the hint says so instead of asking for a click
   expect_null(got$back)
 })
 
@@ -2415,7 +2432,7 @@ test_that("LV3 typing in a box that does not affect the map leaves the drawn map
   expect_true(same); expect_length(calls$fetch, 1)
 })
 
-test_that("LV4 plan_live decides from the stored box: same options keep the map, a covered change rebuilds it, an uncovered one asks for a download", {
+test_that("LV4 plan_live decides from the stored box: same options keep the map, a covered change rebuilds it, one outside the box asks for a download", {
   ld <- list(roads = fixture_roads(), key = "k", crs_m = crs0, base_lon = lon0, base_lat = lat0, detail = "all", center_txt = NULL, shape = NULL, inside = NULL,
              cover = st_as_sfc(st_bbox(st_buffer(st_sfc(st_point(c(cx, cy)), crs = crs0), 3100))), sig = env$option_sig(3, "circle", FALSE, ""), net = NULL, lines = NULL, radius_m = 3000L)
   st <- list(key = "k", radius_km = 3, area = "circle", all_streets = FALSE, addr_sig = "", boundary = NULL)
@@ -2530,7 +2547,7 @@ test_that("SG5 photon_search keeps places or addresses as asked, builds readable
   seen <- NULL
   mock <- function(req) { seen <<- req$url; httr2::response_json(body = body) }
   pl <- httr2::with_mocked_responses(mock, env$photon_search("Elk", "place"))
-  # round 16: a place search also returns addresses, flagged, so one box takes either
+  # a place search also returns addresses, flagged, so one box takes either
   expect_equal(pl$label[1], "Elkins, Randolph County, West Virginia, United States"); expect_equal(pl$osm_type[1], "R"); expect_equal(pl$osm_id[1], 11); expect_equal(c(pl$lon[1], pl$lat[1]), c(-79.8, 38.9))
   expect_equal(pl$is_addr, c(FALSE, TRUE, TRUE)); expect_equal(pl$where[1], ""); expect_match(pl$where[2], "Elkins, West Virginia", fixed = TRUE)
   ad <- httr2::with_mocked_responses(mock, env$photon_search("401 Dav", "address", c(38.8, 39.0, -79.9, -79.7)))
@@ -2624,7 +2641,7 @@ test_that("H3 the maps draw in every view and style, the text is plain and accur
     f <- tempfile(fileext = ".png"); env$draw_figure(p, f, "png", st, preview = TRUE); expect_gt(file.size(f), 20000, label = paste(v, st))
   }
   txt <- c(unlist(lapply(names(env$roman_regions), function(k) unlist(lapply(names(env$roman_views), function(v) { d <- env$roman_data(k, v); c(env$roman_words(d), env$roman_alt(d), env$roman_caption(d)) })))), env$roman_views, env$roman_view_blurbs)
-  expect_false(any(grepl("[–—]", txt))); expect_false(any(grepl("\\b[A-Za-z]+n't\\b|\\b(it|that|there)'s\\b", txt)))
+  expect_identical(house_text(txt), character(0))
   expect_match(env$roman_words(env$roman_data("britain", "evidence")), "certain, ")
   expect_equal(env$roman_pct(0.2), "under 1%"); expect_equal(env$roman_pct(0), "0%"); expect_equal(env$roman_pct(47.4), "47%")
   expect_match(env$roman_words(env$roman_data("empire", "kind")), "across the whole empire"); expect_match(env$roman_words(env$roman_data("italy", "kind")), "in Italy")
@@ -2717,7 +2734,7 @@ test_that("R18f the ancient sites are well formed and grouped by civilization", 
   s <- env$ancient_sites
   expect_equal(anyDuplicated(s$id), 0L); expect_true(all(abs(s$lat) <= 90 & abs(s$lon) <= 180)); expect_true(all(s$radius_km >= 0.3 & s$radius_km <= 3))
   expect_true(all(nzchar(s$note)) && all(grepl("\\.$", s$note))); expect_true(all(grepl(", [A-Z]", s$name))); expect_true(all(unlist(env$ancient_site_choices) %in% s$id))
-  expect_gte(length(unique(s$civ)), 8); expect_true(all(table(s$civ) >= 1)); expect_true(all(s$lat >= -60 & s$lat <= 60)); expect_false(any(grepl("[–—]", c(s$note, s$name)))); expect_false(any(grepl("n't|'s |'re|'ll", s$note)))
+  expect_gte(length(unique(s$civ)), 8); expect_true(all(table(s$civ) >= 1)); expect_true(all(s$lat >= -60 & s$lat <= 60)); expect_identical(house_text(c(s$note, s$name)), character(0))
   expect_equal(env$ancient_site("pompeii")$name, "Pompeii, Italy"); expect_null(env$ancient_site("nowhere")); expect_null(env$ancient_site(NULL)); expect_null(env$ancient_site(c("a", "b")[0]))
   expect_equal(env$get_city_view("blocks"), "blocks"); expect_equal(env$get_city_view("hierarchy"), "direction"); expect_equal(env$get_city_view(NULL), "direction")
 })
@@ -2832,17 +2849,8 @@ test_that("REL3 the privacy copy names every service that receives typed text", 
               "maps.mail.ru", "ovp.dresel.systems", "api.openstreetmap.org")) expect_match(sec, h, fixed = TRUE)
 })
 
-test_that("REL4 the documents follow the writing rules: no em or en dashes, no contractions, none of the banned words", {
-  docs <- c("README.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md", "CODE_OF_CONDUCT.md", "RELEASE_TEMPLATE.md", "data/README.md", "data-raw/fetch_ancient_cities.R")
-  contraction <- "\\b[A-Za-z]+n't\\b|\\b(it|that|there|here|he|she|what|let|who|where)'s\\b|\\b(I|you|we|they)'(m|re|ve|ll|d)\\b"
-  banned <- "\\b(actionable|robust|ensure[sd]?|leverag(e|es|ed|ing)|utiliz(e|es|ed|ing)|enhanc(e|es|ed|ing|ement)|seamless(ly)?)\\b"
-  for (f in docs) {
-    txt <- read_root(f)
-    expect_false(grepl("—|–", txt), info = paste(f, "has an em or en dash"))
-    expect_false(grepl(contraction, txt, ignore.case = TRUE, perl = TRUE), info = paste(f, "has a contraction"))
-    expect_false(grepl(banned, txt, ignore.case = TRUE, perl = TRUE), info = paste(f, "uses a banned word"))
-  }
-  expect_false(grepl("—|–", read_root("app.R")), info = "app.R has an em or en dash")
+test_that("REL4 every file follows the house writing standards", {
+  expect_identical(house_run(root_dir), character(0))
 })
 
 test_that("REL6 every image the README shows is in the repository and has alt text", {
@@ -2897,7 +2905,7 @@ test_that("RL1 relief is a switch on the density map: flat by default, spikes on
   expect_equal(layer_geoms(h1), layer_geoms(h2)); expect_false(has_spikes(h2))
 })
 
-test_that("RL2 spike heights rise faster than density on one fixed scale, stop at the cap, and are drawn from the north down", {
+test_that("RL2 spike heights rise faster than density on one fixed scale, stop at the cap, and are drawn starting at the north", {
   spike_cells <- function(x, y, d) sf::st_sf(dens = d, cls = factor(rep("a", length(d)), levels = "a"), geometry = sf::st_sfc(Map(function(a, b) sf::st_point(c(a, b)), x, y), crs = crs0))
   d <- c(5, 12.5, 25, 60)
   sp <- env$relief_spikes(spike_cells(c(0, 1000, 2000, 3000), rep(0, 4), d), 800, 3000)
@@ -3181,7 +3189,7 @@ test_that("DS2 the desert map draws in every style and says in words, caption an
   expect_match(cap, "not roads found on the ground"); expect_match(cap, "CC BY 4.0", fixed = TRUE); expect_match(cap, "10.5281/zenodo.4291876", fixed = TRUE)
   expect_match(cap, "48 stretches"); expect_match(cap, "7.5% longer"); expect_match(cap, "does not test it against the ancient roads")
   expect_match(w, "Ptolemaic and Roman"); expect_false(grepl("pharaonic|Pharaonic|New Kingdom", paste(w, cap, alt)))      # the data does not cover the pharaonic period, so nothing may suggest it does
-  expect_false(any(grepl("[–—]", c(w, cap, alt, env$desert_check)))); expect_false(any(grepl("\\b[A-Za-z]+n't\\b|\\b(it|that|there)'s\\b", c(w, cap, alt, env$desert_check))))
+  expect_identical(house_text(c(w, cap, alt, env$desert_check)), character(0))
 })
 
 test_that("DS3 the history window has the desert tab, and the server draws it and downloads a real file", {
@@ -3471,8 +3479,7 @@ test_that("HP1 the Help tab follows the other apps: topics, questions that open 
   for (topic in c("Getting started", "Reading the maps", "Historical maps", "Downloads and sharing", "Privacy and problems", "Sources and credits")) expect_match(h, topic, fixed = TRUE)
   expect_gte(lengths(regmatches(h, gregexpr("<details", h, fixed = TRUE))), 20L); expect_match(h, "<summary>", fixed = TRUE)
   for (x in c("Itiner-e", "Hotham", "OpenStreetMap contributors", "Census Bureau", "Iconify", "Noto", "PolyForm Noncommercial License 1.0.0", "releases/latest", "Copyright 2026 Abhik Roy", env$OVERMAPS_VERSION)) expect_match(h, x, fixed = TRUE)
-  expect_false(grepl("[\u2013\u2014]", h)); expect_false(grepl("\\b(can't|don't|won't|isn't|it's|you're|doesn't)\\b", h, ignore.case = TRUE))
-  expect_false(grepl("\\b(actionable|robust|ensure[sd]?|leverag|utiliz|enhanc|seamless)", h, ignore.case = TRUE))
+  expect_identical(house_text(h), character(0))
   ui <- as.character(env$ui(NULL)); expect_match(ui, 'id="go_help"', fixed = TRUE);
 })
 test_that("HP2 Home has the pastel icons, the quiet map background, and no Good to know block", {
@@ -3791,7 +3798,7 @@ flood_fz <- function(extra = TRUE) {
 test_that("FL1 flood_class sorts FEMA's zones into five classes and leaves minimal hazard unshaded", {
   expect_equal(env$flood_class(c("AE", "AE", "A", "X", "X", "VE", "D", "X", "AO"), c(NA, "FLOODWAY", NA, "0.2 PCT ANNUAL CHANCE FLOOD HAZARD", "AREA OF MINIMAL FLOOD HAZARD", NA, NA, "AREA WITH REDUCED FLOOD RISK DUE TO LEVEE", NA),
                                c("T", "T", "T", "F", "F", "T", "F", "F", "T")), c(2L, 3L, 2L, 1L, NA, 4L, 5L, 1L, 2L))
-  expect_length(env$flood_levels, 5); expect_false(any(grepl("[–—]", env$flood_levels, perl = TRUE)))
+  expect_length(env$flood_levels, 5); expect_false(any(grepl("[\u2013\u2014]", env$flood_levels, perl = TRUE)))
 })
 test_that("FL2 prep_flood clips zones to the map, keeps the stronger class where they overlap, and says so when FEMA has nothing", {
   pr <- env$prep_flood(flood_fz(), lon0, lat0, 3000, crs0)

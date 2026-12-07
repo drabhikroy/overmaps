@@ -1,0 +1,46 @@
+{
+  "extensions": [
+    ".md",
+    ".js",
+    ".jsx",
+    ".mjs",
+    ".cjs",
+    ".ts",
+    ".tsx",
+    ".css",
+    ".html",
+    ".sh",
+    ".command",
+    ".py",
+    ".R",
+    ".r",
+    ".Rmd",
+    ".qmd",
+    ".swift",
+    ".yml",
+    ".yaml",
+    ".plist",
+    ".entitlements",
+    ".txt",
+    ".svg",
+    ".toml",
+    ".rs",
+    ".xml",
+    ".cff"
+  ],
+  "exclude": [
+    "LICENSE*",
+    "*/LICENSE*",
+    "*package-lock.json",
+    "*.min.js",
+    "renv/*",
+    "*.Rproj"
+  ],
+  "allowed_terms": [
+    "burnt orange",
+    "Storey (1997)",
+    "Storey, G. R.",
+    "$colour",
+    "\"colour\" %in% s$aesthetics"
+  ]
+}

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- The map statistics say Junctions per square mile or kilometer, and On the grid for the share of streets running within 10 degrees of north to south or east to west. The poster summary uses the same two names.
+- Every GitHub Action is pinned to a full commit, the workflows can only read the repository except where they publish, and Dependabot watches the workflow actions.
+- The tests run the shared house standards from `house-standards/`, the copy every app in the portfolio carries, with this app's settings in `standards.config.json`. `tests/zz-filtered.R` is gone, since the main test files cover what it checked.
+
 ## 1.1.0
 
 - The Current maps picker groups its sixteen map types under four headings and tags the four U.S.-only ones. For a place outside the United States, those four are dimmed with a note.

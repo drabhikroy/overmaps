@@ -66,7 +66,7 @@ with sync_playwright() as p:
     pg.click("#shiny-modal .tab-pane.active label:has(input[name=c_style][value=dusk])"); time.sleep(4); pg.screenshot(path="tests/shots/city_dusk.png")
     pg.select_option("#c_site", "angkor_thom"); time.sleep(0.8)
     ok("changing city says the map is stale", "Press Draw map" in pg.inner_text("#c_status"), pg.inner_text("#c_status"))
-    ok("download enabled", pg.is_visible("#c_download"))
+    ok("download available", pg.is_visible("#c_download"))
     with pg.expect_download(timeout=90000) as dl: pg.click("#c_download")
     d = dl.value; path = "tests/shots/city_download.png"; d.save_as(path)
     ok("download is a PNG named for the city", d.suggested_filename.startswith("streets_pompeii_blocks_") and open(path, "rb").read(4) == b"\x89PNG", d.suggested_filename)

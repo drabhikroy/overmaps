@@ -493,7 +493,7 @@ detail_for <- function(radius_m, all_streets = FALSE) {
 }
 
 # ---- Changing options without downloading again ------------------------------------------------------------------------------
-# A download covers a box around the area that was asked for. Later changes to the radius, the area type, or the street detail are drawn from
+# A download covers a box around the area that was asked for. Later changes to the radius, the area type, or the street detail are built from
 # those same streets whenever they fit inside that box; only a request that reaches past it (a bigger radius, a new place, a new address, or
 # local streets that were left out) needs a fresh download.
 place_key <- function(p, i) paste(p$label[i], round(p$lon[i], 5), round(p$lat[i], 5), sep = "|")
@@ -592,7 +592,7 @@ explain_failure <- function(msg) {
   else if (grepl("no free query slot", m)) c("busy", "it had no free query slot")
   else if (grepl("status 429|status 406", m)) c("busy", "it is rate-limiting requests")
   else if (grepl("status 50[0-9]|could not finish", m)) c("busy", "it is overloaded")
-  else if (grepl("connection refused|failed to connect|could not connect|connect tunnel|couldn't connect|connection reset|ssl|tls|certificate|proxy|recv failure|send failure", m)) c("unreachable", "the connection was refused or interrupted")
+  else if (grepl("connection refused|failed to connect|could not connect|connect tunnel|couldn't connect|connection reset|ssl|tls|certificate|proxy|recv failure|send failure", m)) c("unreachable", "the connection was refused or interrupted")  # standards: allow, libcurl's own wording
   else if (grepl("timeout|timed out", m)) c("slow", "it did not answer in time")
   else if (grepl("status 4", m)) c("rejected", "it rejected the request")
   else c("other", "it failed")
@@ -1486,7 +1486,7 @@ make_labels <- function(lines, radius_m, crs_m, center_m, shape = NULL) {
   by_name <- through |>
     mutate(rank = as.integer(role)) |>
     group_by(name) |>
-    summarise(rank = min(rank), geometry = st_union(geometry), .groups = "drop")
+    summarize(rank = min(rank), geometry = st_union(geometry), .groups = "drop")
 
   lab <- pmap_dfr(list(by_name$name, by_name$rank, st_geometry(by_name)), function(nm, rk, g) {
     tryCatch({
@@ -1529,7 +1529,7 @@ make_labels <- function(lines, radius_m, crs_m, center_m, shape = NULL) {
 
 # Totals by road role, used by the figure's subtitle and the summary tiles above the map.
 road_stats <- function(lines) {
-  by_role <- lines |> st_drop_geometry() |> group_by(role) |> summarise(km = sum(km), .groups = "drop") |>
+  by_role <- lines |> st_drop_geometry() |> group_by(role) |> summarize(km = sum(km), .groups = "drop") |>
     complete(role, fill = list(km = 0))
   total_km <- sum(by_role$km)
   list(by_role = by_role,
@@ -1540,7 +1540,7 @@ road_stats <- function(lines) {
 }
 
 # ---- Map types ----------------------------------------------------------------
-# Every type is drawn from the same downloaded streets. Two types ask for one more download, only when chosen: Bike & walk (separate paths) and Street lights (lamps and lit paths).
+# Every type is built from the same downloaded streets. Two types ask for one more download, only when chosen: Bike & walk (separate paths) and Street lights (lamps and lit paths).
 # Block length: a street is cut where it meets another, and each piece is a block, colored by how far it runs between junctions. Streets on the ground are
 # cut among themselves and bridges and tunnels among themselves (see network_stats), so an overpass does not shorten a block. Pieces cut by the edge of the map
 # come out short, which the caption says.
@@ -1668,7 +1668,7 @@ hex_density <- function(segs, radius_m, center_m, shape = NULL, across = 11) {
   dq <- abs(rq - q); dr <- abs(rr - r); dz <- abs(rz - z)
   fq <- dq > dr & dq > dz; fr <- !fq & dr > dz
   rq[fq] <- -rr[fq] - rz[fq]; rr[!fq & !fr] <- -rq[!fq & !fr] - rz[!fq & !fr]
-  cells <- tibble(q = rq, r = rr, len = segs$len) |> group_by(q, r) |> summarise(len = sum(len), .groups = "drop")
+  cells <- tibble(q = rq, r = rr, len = segs$len) |> group_by(q, r) |> summarize(len = sum(len), .groups = "drop")
   cells$x <- cxy[1] + s * sqrt(3) * (cells$q + cells$r / 2); cells$y <- cxy[2] + s * 1.5 * cells$r
   ang <- (30 + 60 * 0:6) * pi / 180
   polys <- lapply(seq_len(nrow(cells)), function(i) st_polygon(list(cbind(cells$x[i] + s * cos(ang), cells$y[i] + s * sin(ang)))))
@@ -1682,7 +1682,7 @@ hex_density <- function(segs, radius_m, center_m, shape = NULL, across = 11) {
 }
 
 # Network measures from the street geometry alone. Streets are cut where they cross; a node where three or more street pieces meet is an
-# intersection and a node with one is a dead end. Pieces cut by the edge of the map end there without being dead ends, so nodes close to the
+# junction and a node with one is a dead end. Pieces cut by the edge of the map end there without being dead ends, so nodes close to the
 # edge are ignored. Crossings are found geometrically; streets tagged as a bridge or tunnel are kept apart from the ones on the ground, so an overpass is not counted as a junction.
 max_net_lines <- 40000
 # Bridges and tunnels, as tagged in OpenStreetMap ("no" and missing mean the street is on the ground).
@@ -1731,7 +1731,7 @@ orientation_order <- function(segs) {
 net_tiles <- function(net) {
   if (is.null(net)) return(NULL)
   per <- net$int_per_km2 * uf()^2
-  list(list(cls = "s-net", value = format(round(per), big.mark = ","), label = paste0("Intersections per ", if (ulab() == "mi") "square mile" else "square km"),
+  list(list(cls = "s-net", value = format(round(per), big.mark = ","), label = paste0("Junctions per ", if (ulab() == "mi") "square mile" else "square km"),
             note = paste0(format(net$n_int, big.mark = ","), " counted; more means a more walkable grid")),
        list(cls = "s-net", value = if (is.na(net$dead_share)) "n/a" else paste0(round(100 * net$dead_share), "%"), label = "Dead ends",
             note = "share of street ends that are cul-de-sacs"),
@@ -1815,7 +1815,7 @@ view_data_core <- function(view, lines, radius_m, center_m, shape = NULL, center
                                    "at {round(100 * sh8[main])}% of the length, and {grid_pct}% runs within 10 degrees of north\u2013south or east\u2013west.")),
       caption = "each street is colored by its average heading, weighted by length; opposite directions share a color",
       tiles = list(t_total, tile("s-through", dir_labels[main], "Main direction", paste0(round(100 * sh8[main]), "% of street length")),
-                   tile("s-local", paste0(grid_pct, "%"), "Grid-aligned", "within 10\u00b0 of N\u2013S or E\u2013W"))))
+                   tile("s-local", paste0(grid_pct, "%"), "On the grid", "within 10\u00b0 of N\u2013S or E\u2013W"))))
   }
 
   if (view == "active") {
@@ -2260,7 +2260,7 @@ make_map <- function(lines, place, lon, lat, radius_m, crs_m, label_roads = TRUE
     map_plot <- base + area_layers + shore + ways + rev(street_layers) +
       geom_sf(data = keys, aes(fill = cls), alpha = 0, color = NA, show.legend = TRUE) +
       scale_fill_manual(values = setNames(c(nt$water, nt$wood, nt$park), lv), labels = leg, limits = if (length(present) > 0) present else lv, name = NULL, drop = FALSE) +
-      guides(fill = guide_legend(nrow = 1, override.aes = list(colour = pal$ring, linewidth = 0.25, alpha = 1))) + frame
+      guides(fill = guide_legend(nrow = 1, override.aes = list(color = pal$ring, linewidth = 0.25, alpha = 1))) + frame
   } else if (view == "parking") {
     rl <- roles$role; lw <- roles$lw
     street_layers <- lapply(seq_along(rl), function(i) {
@@ -2274,7 +2274,7 @@ make_map <- function(lines, place, lon, lat, radius_m, crs_m, label_roads = TRUE
     map_plot <- base + lot_layer + rev(street_layers) +
       geom_sf(data = keys, aes(fill = cls), alpha = 0, color = NA, show.legend = TRUE) +
       scale_fill_manual(values = setNames(pal$dens[5], pk_lab), limits = pk_lab, name = NULL, drop = FALSE) +
-      guides(fill = guide_legend(nrow = 1, override.aes = list(colour = pal$ring, linewidth = 0.25, alpha = 1))) + frame
+      guides(fill = guide_legend(nrow = 1, override.aes = list(color = pal$ring, linewidth = 0.25, alpha = 1))) + frame
   } else if (view == "food") {
     rl <- roles$role; lw <- roles$lw
     if (!isTRUE(vd$has_food)) {
@@ -2358,7 +2358,7 @@ make_map <- function(lines, place, lon, lat, radius_m, crs_m, label_roads = TRUE
       map_plot <- base + zone_layer + rev(street_layers) +
         geom_sf(data = keys, aes(fill = cls), alpha = 0, color = NA, show.legend = TRUE) +
         scale_fill_manual(values = fills, labels = leg, limits = present, name = NULL, drop = FALSE) +
-        guides(fill = guide_legend(nrow = 2, byrow = TRUE, override.aes = list(colour = pal$ring, linewidth = 0.25, alpha = 1))) + frame
+        guides(fill = guide_legend(nrow = 2, byrow = TRUE, override.aes = list(color = pal$ring, linewidth = 0.25, alpha = 1))) + frame
     }
   } else if (view == "jobs") {
     rl <- roles$role; lw <- roles$lw
@@ -2377,7 +2377,7 @@ make_map <- function(lines, place, lon, lat, radius_m, crs_m, label_roads = TRUE
         geom_sf(data = keys, aes(fill = cls), alpha = 0, color = NA, show.legend = TRUE) +
         scale_fill_manual(values = fills, limits = lv, name = "Jobs per employed resident", drop = FALSE) +
         guides(fill = guide_legend(nrow = 2, byrow = TRUE, title.position = "top", title.hjust = 0.5,
-                                   override.aes = list(colour = pal$ring, linewidth = 0.25, alpha = 1))) + frame +
+                                   override.aes = list(color = pal$ring, linewidth = 0.25, alpha = 1))) + frame +
         theme(legend.key.width = unit(0.9, "cm"), legend.key.height = unit(0.5, "cm"), legend.key.spacing.x = unit(10, "pt"),
               legend.margin = margin(18, 0, 10, 0), legend.title = element_text(size = 11, color = pal$muted, margin = margin(0, 0, 6, 0)),
               legend.text = element_text(size = 10.5, color = pal$muted, margin = margin(l = 4)))
@@ -2399,7 +2399,7 @@ make_map <- function(lines, place, lon, lat, radius_m, crs_m, label_roads = TRUE
         geom_sf(data = keys, aes(fill = cls), alpha = 0, color = NA, show.legend = TRUE) +
         scale_fill_manual(values = fills, limits = lv, name = paste0(vd$what, " per ", vd$unit_area), drop = FALSE) +
         guides(fill = guide_legend(nrow = 2, byrow = TRUE, title.position = "top", title.hjust = 0.5,
-                                   override.aes = list(colour = pal$ring, linewidth = 0.25, alpha = 1))) + frame +
+                                   override.aes = list(color = pal$ring, linewidth = 0.25, alpha = 1))) + frame +
         theme(legend.key.width = unit(0.9, "cm"), legend.key.height = unit(0.5, "cm"), legend.key.spacing.x = unit(10, "pt"),
               legend.margin = margin(18, 0, 10, 0), legend.title = element_text(size = 11, color = pal$muted, margin = margin(0, 0, 6, 0)),
               legend.text = element_text(size = 10.5, color = pal$muted, margin = margin(l = 4)))
@@ -2441,7 +2441,7 @@ make_map <- function(lines, place, lon, lat, radius_m, crs_m, label_roads = TRUE
     map_plot <- base + layer +
       geom_sf(data = keys, aes(fill = cls), alpha = 0, color = NA, show.legend = TRUE) + fill_scale +
       guides(fill = guide_legend(nrow = 1, title.position = "top", label.position = "bottom", title.hjust = 0.5,
-                                 override.aes = list(colour = pal$ring, linewidth = 0.25, alpha = 1))) + frame +
+                                 override.aes = list(color = pal$ring, linewidth = 0.25, alpha = 1))) + frame +
       theme(legend.key.width = unit(1.7, "cm"), legend.key.height = unit(0.42, "cm"), legend.key.spacing.x = unit(0, "pt"),
             legend.margin = margin(18, 0, 16, 0), legend.title = element_text(size = 11, color = pal$muted, margin = margin(0, 0, 6, 0)),
             legend.text = element_text(size = 10, color = pal$muted, margin = margin(t = 4)))
@@ -3330,7 +3330,7 @@ help_page <- function() {
           help_section("Can I change the title or hide the summary line?",
             p("Yes. Under Choose a look, type your own title, or turn off Show the summary line. Both change the map on screen and the download. The source note at the bottom always stays, because the licenses of the map data require credit.")),
           help_section("Why does a place look thin or empty?",
-            p("Every map is drawn from what volunteers have mapped in OpenStreetMap, not from measured traffic or an official survey. Some places are mapped in great detail and others barely at all. Speed limits and street lights are tagged unevenly, so those maps say in their caption how much was found.")),
+            p("Every map is built from what volunteers have mapped in OpenStreetMap, not from measured traffic or an official survey. Some places are mapped in great detail and others barely at all. Speed limits and street lights are tagged unevenly, so those maps say in their caption how much was found.")),
           help_section("What does the Color vision setting do?",
             p("It recolors the whole app and every map for deuteranopia, protanopia, tritanopia, or grayscale. Speed, direction, and nature colors change, and in grayscale lightness alone carries the meaning. Line weights, legends, and labels carry meaning too, so color is never the only clue. Each palette was tested under simulated color vision.")),
           help_section("What is in Settings?",
@@ -3505,7 +3505,7 @@ ui <- function(request) {
           selectInput("cmp_preset", "Or add a well-known street plan", choices = compare_presets, selected = "", selectize = FALSE, width = "100%"),
           p(class = "fine", "Separate places with a semicolon, up to ", max_compare_extra, ". The first match for each name is used, so add the state or country for a small town. Draw the first map before comparing.")),
         accordion_panel("About this map",
-          p(class = "fine", "Every map type is drawn from how the community has tagged streets in OpenStreetMap, not from measured traffic. ",
+          p(class = "fine", "Every map type is built from how the community has tagged streets in OpenStreetMap, not from measured traffic. ",
             "Speed limits in particular are patchy in many places, and the map says how much is missing. ",
             "The city limit is the boundary mapped in OpenStreetMap, which can differ from the legal one. The circle view dims everything outside it; ",
             "\"City limits only\" draws just the inside, up to ", max_city_km2, " square kilometers. Without a boundary, or for a larger place, the map is a plain circle. Large areas in dense cities can be slow."),
@@ -3676,7 +3676,7 @@ roman_view_blurbs <- c(kind = "Which routes the atlas counts as main roads.",
                        slope = "Average slope along each stretch, from elevation data.",
                        days = "How long it took to reach each stretch from Rome.")
 roman_how <- c(foot = "On foot", cart = "By cart", courier = "By courier")
-# Day-count class breaks for each way of travelling, so the colors mean something in each case.
+# Day-count class breaks for each way of traveling, so the colors mean something in each case.
 roman_day_breaks <- list(foot_road = c(15, 30, 60, 120), cart_road = c(8, 15, 30, 60), courier_road = c(5, 10, 20, 40),
                          foot_sea = c(5, 10, 20, 40), cart_sea = c(4, 8, 15, 30), courier_sea = c(3, 6, 12, 24))
 roman_pick <- function(x, choices, default) { x <- as.character(x %||% default)[1]; if (isTRUE(x %in% choices)) x else default }
@@ -4193,8 +4193,8 @@ compare_rows <- function(lines, vh, vdir, net, units, detail) {
     list(list(label = "Street mapped", value = vh$tiles[[1]]$value),
          list(label = "Local streets", value = if (identical(detail, "all")) vh$tiles[[3]]$value else "not included"),
          list(label = "Main direction", value = paste0(main$value, " (", main$note, ")")),
-         list(label = "Grid-aligned streets", value = grid$value),
-         list(label = if (is.null(nt)) "Intersections" else nt[[1]]$label, value = if (is.null(nt)) "n/a" else nt[[1]]$value),
+         list(label = "Streets on the grid", value = grid$value),
+         list(label = if (is.null(nt)) "Junctions" else nt[[1]]$label, value = if (is.null(nt)) "n/a" else nt[[1]]$value),
          list(label = "Dead ends", value = if (is.null(nt)) "n/a" else nt[[2]]$value),
          list(label = "One-way streets (as tagged)", value = if (is.null(nt)) "n/a" else nt[[3]]$value),
          list(label = "Orderliness (1 is a perfect grid)", value = if (is.null(nt)) "n/a" else nt[[4]]$value))
@@ -4565,7 +4565,7 @@ server <- function(input, output, session) {
     shiny::validate(shiny::need(length(r_km) == 1 && is.finite(r_km), "Please choose a radius."))
     radius_m <- as.integer(round(min(max(r_km, min_radius_km), max_radius_km) * 1000))
     lon <- p$lon[i]; lat <- p$lat[i]
-    # Optional address as the center of the map (not used with "City limits only", which is drawn from the boundary).
+    # Optional address as the center of the map (not used with "City limits only", which uses the boundary).
     center_txt <- NULL
     addr <- trimws(input$addr %||% "")
     if (isTRUE(input$use_addr) && !isTRUE(input$area == "city") && nzchar(addr)) {

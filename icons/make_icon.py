@@ -152,7 +152,6 @@ def tile(theme, pid, detail=True, label=True):
             f'<rect x="1.5" y="1.5" width="{N-3}" height="{N-3}" rx="{R}" fill="none" stroke="{t["edge"]}" stroke-width="3" opacity=".55"/></svg>')
 
 def watermark():
-    t = THEMES["bg"]
     return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {N} {N}"><defs><clipPath id="wm"><circle cx="256" cy="256" r="250"/></clipPath></defs>'
             f'<g clip-path="url(#wm)">{art("bg", "w", True)}</g><circle cx="256" cy="256" r="250" fill="none" stroke="#cfc8b6" stroke-width="4"/></svg>')
 

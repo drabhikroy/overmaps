@@ -85,7 +85,7 @@ The Itiner-e road network, shown by region and as main and secondary roads, stre
 
 #### Ancient cities
 
-Street plans of ninety ancient sites in 22 regions, drawn from excavated streets mapped in OpenStreetMap. Each plan starts at a radius fitted just past the mapped streets. The sites include the following.
+Street plans of ninety ancient sites in 22 regions, built from excavated streets mapped in OpenStreetMap. Each plan starts at a radius fitted just past the mapped streets. The sites include the following.
 
 | Group | Sites |
 | --- | --- |

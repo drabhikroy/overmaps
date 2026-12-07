@@ -1,4 +1,4 @@
-import time, os, json
+import time, os
 from playwright.sync_api import sync_playwright
 os.makedirs("tests/shots", exist_ok=True)
 R = {}
