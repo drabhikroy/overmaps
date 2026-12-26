@@ -2873,7 +2873,7 @@ html:has(body.cb-gray) { filter: grayscale(1); }
 .stage > *, .map-card .card-body, #map { min-width: 0; }
 main.bslib-page-main, .bslib-sidebar-layout > .main { min-width: 0 !important; }
 .stage { width: 100%; max-width: 100%; padding-top: 24px; }   /* the same 24 px of stage above the paper and stats as below, so the page looks like a sheet on a desk */
-.stats-slot { display: block !important; grid-column: 2; grid-row: 1; min-height: 0; overflow-y: auto; background: transparent; }
+.stats-slot { display: block !important; grid-column: 2; grid-row: 1; min-height: 0; overflow-y: auto; background: transparent; padding: 0 .85rem .85rem 0; }
 .map-card { grid-column: 1; grid-row: 1; }
 .stage:not(:has(.stats-slot > *)) { grid-template-columns: minmax(0, 1fr); }   /* no numbers yet: the empty graphic centers in the whole stage, not beside a blank column */
 .stage:not(:has(.stats-slot > *)) > .stats-slot { display: none !important; }
@@ -2914,14 +2914,20 @@ body:has(#inspect:checked) #map img { cursor: crosshair; }
 .stat-mini .stat-note { font-size: .72rem; }
 .s-total { --accent: var(--bs-primary); } .s-local { --accent: #9aa8b6; } .s-through { --accent: #a6372a; }
 @media (max-width: 1100px) {
-  .stage { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
-  .stats-slot { grid-column: 1; grid-row: 1; overflow: visible; }
-  .map-card { grid-column: 1; grid-row: 2; }
+  .stage { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; }   /* the map keeps the top of the page and the figures go under it */
+  .stats-slot { grid-column: 1; grid-row: 2; max-height: 13.5rem; padding: 0 .85rem .85rem; }
+  .map-card { grid-column: 1; grid-row: 1; }
   .stat-row { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .stat-row > .stat-head, .stat-row > .stat-mini { grid-column: 1 / -1; }
+  .stat-row.stat-mini { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .stat-value { font-size: 1.6rem; }
   .zoom-hint { display: none; }
 }
-@media (max-width: 760px) { .stat-row { grid-template-columns: 1fr; } .stat-note { display: none; } }
+@media (max-width: 760px) {
+  .stats-slot { max-height: none; }
+  .stat-row, .stat-row.stat-mini { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .stat-note { display: none; }
+}
 .map-card { border: 0; background: transparent; box-shadow: none; flex: 1 1 auto; min-height: 0; }
 .map-card .card-body { padding: 0; display: flex; align-items: center; justify-content: center; min-height: 0; }
 #map { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; min-height: 0; }
@@ -3184,6 +3190,8 @@ style_choice_names_for <- function(mode = "standard") lapply(names(styles), func
 style_choice_names <- style_choice_names_for("standard")
 
 max_title_chars <- 80
+title_pause_ms <- 800         # a poster title is redrawn once typing stops for this long, since every redraw takes a second or more
+max_link_chars <- 2000        # a share link is a few hundred characters; anything far longer is not one
 view_choice_names <- lapply(names(views), function(k)
   tagList(span(class = "vt", views[[k]]), span(class = "vb", view_blurbs[[k]])))
 # The Current maps picker sorts the map types under four short headings, so sixteen choices can be scanned. Each group holds an even number, which keeps the
@@ -3361,9 +3369,9 @@ help_page <- function() {
           help_section("What is Print size?",
             p("The sheet size of the download, from 8 by 10 inches up to 24 by 30. Type and lines scale with the sheet. Very large sizes at high resolution are held to a file size that opens reliably, and the app says so when it does that.")),
           help_section("Can I get the numbers behind a map?",
-            p("Yes. Next to Download, Numbers (CSV) saves a small spreadsheet file with the place, the map type, the summary line and sources, the figures shown under the map, and the amount in each legend class, in the units on screen. Below it, Alt text for this map holds a description of the map, ready to copy for a post or a document.")),
+            p("Yes. Next to Download, Numbers (CSV) saves a small spreadsheet file with the place, the map type, the summary line and sources, the figures shown beside the map, and the amount in each legend class, in the units on screen. Below it, Alt text for this map holds a description of the map, ready to copy for a post or a document.")),
           help_section("How do I share a map?",
-            p("On Current maps, draw the map, then copy the link under Share. Opening it redraws the same place, map type, look, and color vision choice for another person.")),
+            p("On Current maps, draw the map, then copy the link under Share and send it. The other person pastes it into the place box of their own copy of Overmaps and presses Find, and the same place, map type, look, and color vision choice are drawn there. The link does not open by itself on another computer, because Overmaps runs on yours.")),
           help_section("Can I compare places?",
             p("Yes. Open Compare places near the bottom of the Current maps sidebar, type up to three other places separated by semicolons, or add a well-known planned street grid. The places are drawn side by side at the same radius with the numbers underneath."))),
         help_topic("Privacy and problems",
@@ -4216,6 +4224,11 @@ share_url <- function(params, base = "") {
   if (is.null(params)) return("")
   paste0(base, "?", paste0(names(params), "=", vapply(params, function(x) utils::URLencode(as.character(x), reserved = TRUE), ""), collapse = "&"), "&go=1")
 }
+# A copy of the app on one computer cannot be reached from another, so a link made there is passed on by pasting it into the place box. Only the part after the
+# question mark is ever read: the address in front is not opened, and the length is capped so a huge paste is ignored.
+is_share_link <- function(x) { x <- trimws(as.character(x %||% "")); length(x) == 1 && nchar(x) <= max_link_chars && grepl("^https?://[^[:space:]?]*[?]([^[:space:]]*&)?q=", x) }
+share_query <- function(link) sub("^[^?]*", "", trimws(link))
+is_local_host <- function(host) isTRUE(host %in% c("127.0.0.1", "localhost", "[::1]", "::1"))
 # Turn a query string into the settings it describes; invalid pieces are dropped.
 parse_share <- function(qs) {
   x <- tryCatch(shiny::parseQueryString(qs %||% ""), error = function(e) list())
@@ -4249,6 +4262,7 @@ server <- function(input, output, session) {
     q <- trimws(restore$q %||% (if (!is.null(row)) row$label) %||% input$query %||% "")      # a shared link or a pick supplies its text itself: the text box update has not come back from the browser yet
     restore$q <- NULL
     req(nzchar(q))
+    req(supplied || !is_share_link(q))                     # a pasted link is opened below; it must never be sent to a place search
     if (!supplied) picked_text$place <- q
     if (nchar(q) > max_query_chars) {
       showNotification(paste0("Please keep the place name under ", max_query_chars, " characters."), type = "warning")
@@ -4379,6 +4393,14 @@ server <- function(input, output, session) {
     apply_settings(st)
   }, once = TRUE)
 
+  # A link pasted into the place box draws its map here, whichever computer it was made on.
+  observeEvent(input$find, {
+    if (!is_share_link(input$query)) return()
+    st <- parse_share(share_query(input$query))
+    if (is.null(st)) { showNotification("That link does not hold a map this app can draw. Copy the whole link and paste it again.", type = "warning"); return() }
+    st$go <- TRUE; apply_settings(st)
+  })
+
   # Saved settings: only when the person turns the switch on. The browser keeps one short line of text (the same options a share link holds, without the address);
   # it is read back once at the start of a visit when no share link was opened, and fills the controls without drawing.
   saved_qs <- reactive({
@@ -4417,7 +4439,10 @@ server <- function(input, output, session) {
     tagList(div(class = "find-row",
                 tags$input(id = "share_url", type = "text", readonly = "readonly", class = "form-control", value = url, `aria-label` = "Link to this map", onfocus = "this.select()"),
                 tags$button(type = "button", id = "share_copy", class = "btn btn-outline-primary", onclick = "streetMapsCopyLink()", "Copy")),
-            p(class = "fine", "Opening the link draws this map again with the same place, size, map type, and style. The link contains the place or address you typed, so check it before you share it."))
+            p(class = "fine", if (is_local_host(session$clientData$url_hostname))
+                "To send this map to someone else who has Overmaps, send them this link. They paste it into the place box and press Find. On this computer the link also opens by itself while Overmaps is running."
+              else "Opening the link draws this map again with the same place, size, map type, and style."),
+            p(class = "fine", "The link contains the place or address you typed, so check it before you share it."))
   })
 
   # Compare: build both maps, show them in a window with the numbers, and offer the picture as a download.
@@ -4501,7 +4526,7 @@ server <- function(input, output, session) {
   observeEvent(input$typed, {
     ty <- input$typed; kind <- ty$kind; text <- trimws(as.character(ty$text %||% ""))
     if (!isTRUE(kind %in% c("place", "address")) || !isTRUE(input$suggest %||% TRUE)) return()
-    if (length(text) != 1 || nchar(text) < 3 || nchar(text) > 80) { sugg[[kind]] <- NULL; return() }
+    if (length(text) != 1 || nchar(text) < 3 || nchar(text) > 80 || is_share_link(text)) { sugg[[kind]] <- NULL; return() }
     if (identical(picked_text[[kind]], text)) return()      # the box holds the suggestion that was just clicked: nothing more to suggest
     near <- NULL; bias <- NULL
     if (kind == "place" && looks_like_address(text)) {        # a house number with no town: lean toward the place already on the map
@@ -4801,14 +4826,16 @@ server <- function(input, output, session) {
   })
   active_commute <- function() if (identical(get_view(input$view), "jobs")) commute_data() else NULL
   # The poster's title: the place unless the person typed their own (kept short so it fits on one or two lines).
-  poster_title <- reactive({ t <- trimws(gsub("[\r\n\t]+", " ", input$poster_title %||% "")); if (nzchar(t)) substr(t, 1, max_title_chars) else NULL })
+  # Two readings of the same box: the screen waits for a pause in the typing, while a file uses exactly what the box holds when Download is pressed.
+  poster_title_now <- reactive({ t <- trimws(gsub("[\r\n\t]+", " ", input$poster_title %||% "")); if (nzchar(t)) substr(t, 1, max_title_chars) else NULL })
+  poster_title <- debounce(poster_title_now, title_pause_ms)
   show_summary <- reactive(!isFALSE(input$show_summary))
-  build_for <- function(style) {
+  build_for <- function(style, title = poster_title()) {
     g <- geo(); pth <- active_paths(); lgt <- active_lights(); nat <- active_nature(); cen <- active_census(); plc <- active_places(); fld <- active_flood(); com <- active_commute(); trn <- active_transit()
     make_map(g$lines, g$place, g$lon, g$lat, g$radius_m, g$crs_m, label_roads = isTRUE(input$labels), style = style, view = input$view, units = as_unit(input$units),
              show_local = isTRUE(input$locals), shape = g$shape, inside = g$inside, detail = g$detail, center_txt = g$center_txt, paths = pth,
              relief = isTRUE(input$relief), lights = lgt, nature = nat, census = cen, places = plc, flood = fld, commute = com, transit = trn,
-             title = poster_title(), show_summary = show_summary())
+             title = title, show_summary = show_summary())
   }
   built <- reactive(build_for(sid()))
   dl_style <- reactive(style_key(input$style, input$dl_cvd %||% "standard"))      # the file's own color vision, Standard unless the person changes it
@@ -4874,6 +4901,9 @@ server <- function(input, output, session) {
                    list(p(class = "fine zoom-hint", "Click the map to open it at full resolution. Click again to fit the window. Press Esc to close."))))
   })
 
+  # The page folds this column away while it is empty, and Shiny skips an output that is not showing, so left alone it would stay empty for good.
+  outputOptions(output, "stats", suspendWhenHidden = FALSE)
+
   output$map <- renderImage({
     g <- geo(); vd <- vdata()
     p <- withProgress(message = "Drawing map", value = 0.5, built())
@@ -4914,11 +4944,11 @@ server <- function(input, output, session) {
     content = function(file) {
       fmt <- if (isTRUE(input$format %in% export_formats)) input$format else "png"
       g <- geo()
-      cached <- file.path(export_dir(), paste0(export_key(g$place, poster_title(), show_summary(), g$lon, g$lat, g$radius_m, g$shape, g$inside, input$view, dl_style(), print_key(),
+      cached <- file.path(export_dir(), paste0(export_key(g$place, poster_title_now(), show_summary(), g$lon, g$lat, g$radius_m, g$shape, g$inside, input$view, dl_style(), print_key(),
                                                           isTRUE(input$locals), isTRUE(input$labels), g$detail, g$center_txt, as_unit(input$units), fmt, isTRUE(input$relief), if (fmt %in% raster_formats) res_pick(input$res) else "vector", "v6"), ".", format_ext[[fmt]]))
       if (!file.exists(cached)) {
         tmp <- tempfile(tmpdir = export_dir(), fileext = paste0(".", format_ext[[fmt]]))
-        sty <- dl_style(); draw_figure(if (identical(sty, sid())) built() else build_for(sty), tmp, fmt, sty, print_key = print_key(), res = res_pick(input$res))
+        sty <- dl_style(); draw_figure(if (identical(sty, sid()) && identical(poster_title_now(), poster_title())) built() else build_for(sty, poster_title_now()), tmp, fmt, sty, print_key = print_key(), res = res_pick(input$res))
         file.rename(tmp, cached); prune_exports()
       }
       file.copy(cached, file, overwrite = TRUE)
@@ -5135,4 +5165,10 @@ server <- function(input, output, session) {
   observeEvent(input$expanded, for (id in c("sb", "h_sb", "c_sb", "d_sb")) try(bslib::toggle_sidebar(id, open = !isTRUE(input$expanded)), silent = TRUE))
 }
 
-shinyApp(ui, server)
+# Browsers keep saved settings and the light or dark choice separately for each address, port included, and Shiny picks a new port at every start. Using the same
+# port each time is what lets those choices last. A port set by the person or by a host wins, and if this one is busy Shiny picks another as before.
+home_port <- 4187L
+port_is_free <- function(port, host = "127.0.0.1") tryCatch({ httpuv::randomPort(min = port, max = port, host = host, n = 1); TRUE }, error = function(e) FALSE)
+app_options <- function(free = port_is_free) if (is.null(getOption("shiny.port")) && free(home_port)) list(port = home_port) else list()
+
+shinyApp(ui, server, options = app_options())

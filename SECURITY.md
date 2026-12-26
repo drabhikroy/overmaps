@@ -14,11 +14,13 @@ Overmaps runs on the machine that starts it. It keeps no account and writes no t
 - `api.openstreetmap.org` is the fallback source of street geometry for small areas.
 - Google Fonts is contacted at startup for the map typefaces. If it cannot be reached, the app falls back to a standard sans serif font.
 
-Suggestions can be turned off in the Settings section of the sidebar. Nothing else about you is sent.
+Suggestions can be turned off on the Settings page. Nothing else about you is sent.
 
-Three things are worth knowing.
+Four things are worth knowing.
 
-A share link contains the place or address you typed, so check it before you pass it on.
+A share link contains the place or address you typed, so check it before you pass it on. When someone pastes a link into the place box, the address in front of the question mark is never opened, and only the map choices after it are read.
+
+The app listens only on your own computer, at `127.0.0.1` and port 4187 when that port is free. Other computers cannot reach it.
 
 Saved settings are optional. When on, they are kept in your browser under one key, `overmaps.settings`, and they never include the address.
 

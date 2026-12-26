@@ -55,7 +55,7 @@ Search by address, city, or landmark. Address suggestions appear as you type, in
 
 - **Circle, city limits, or both.** The radius starts just past the city limits, around the middle of the city. Choose a radius from 1 to 5 kilometers (or miles), outline the city limits, or map the city limits alone.
 - **Compare places.** Put places side by side, including well-known planned street grids.
-- **Share a map.** A link redraws the same map for another person.
+- **Share a map.** Send the link under Share to someone who has Overmaps. They paste it into the place box and press Find, and the same map is drawn on their computer.
 
 ### Looks and page theme
 
@@ -124,7 +124,7 @@ Modeled camel caravan routes across the Eastern Desert in the Ptolemaic and Roma
 
 Choose a file type (PNG, JPEG, TIFF, PDF, SVG, or EPS) and a resolution (150 dpi, 300 dpi, 600 dpi, or Maximum) side by side, at print sizes from 8 by 10 to 24 by 30 inches. PDF, SVG, and EPS are vector files, so their resolution menu offers only Vector. Very large sizes at high resolution are held to a file-size limit of about 45 million pixels. Maximum uses the most the size allows, and the page says when a size is capped. Every Download section also has a Color vision of the file menu, which starts at Standard.
 
-On Current maps, Numbers (CSV) saves the figures behind the map as a small spreadsheet: the summary line, the sources, the figures under the map, and the amount in each legend class, in the units on screen. Alt text for this map, below the buttons, holds a ready-made description to copy when you post or embed the picture.
+On Current maps, Numbers (CSV) saves the figures behind the map as a small spreadsheet: the summary line, the sources, the figures beside the map, and the amount in each legend class, in the units on screen. Alt text for this map, below the buttons, holds a ready-made description to copy when you post or embed the picture.
 
 ### In the app
 
@@ -186,6 +186,8 @@ On a Mac you can also double-click `launch_overmaps.command` in Finder. From an 
 shiny::runApp(".", launch.browser = TRUE)
 ```
 
+Overmaps opens at the same address every time, `http://127.0.0.1:4187`, because browsers keep saved settings and the light or dark choice separately for each address. If another program is already using that address, Overmaps opens at a different one for that session, and your saved settings are back the next time.
+
 ### Getting help
 
 The Help tab inside the app lists the version and license. For bugs and questions, open an issue at <https://github.com/drabhikroy/overmaps/issues>.
@@ -230,7 +232,7 @@ Overmaps has no accounts and no telemetry. Place text goes to the services that 
 
 ### Dependencies
 
-The full list is in `DESCRIPTION`. The app uses shiny, bslib, sf, osmdata, dplyr, tidyr, purrr, tibble, stringr, ggplot2, ggtext, showtext, sysfonts, glue, patchwork, httr2, ragg, jsonlite, stringi, and rlang.
+The full list is in `DESCRIPTION`. The app uses shiny, bslib, sf, osmdata, dplyr, tidyr, purrr, tibble, stringr, ggplot2, ggtext, showtext, sysfonts, glue, patchwork, httr2, httpuv, ragg, jsonlite, stringi, and rlang.
 
 ### Running from source
 

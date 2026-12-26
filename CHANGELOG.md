@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The figures beside the map are back, and so are the details of a street you click. The column that holds them stayed folded away, because it was only filled once it was showing.
+- A share link now works for another person. They paste it into the place box of their own copy of Overmaps and press Find. The link used to need the computer it was made on.
+- Overmaps opens at the same address each time, so Remember my settings and the light or dark choice are still there the next time you start it.
+- A poster title is drawn once you pause, not at every few letters. Download always uses the title as it stands.
 - The map statistics say Junctions per square mile or kilometer, and On the grid for the share of streets running within 10 degrees of north to south or east to west. The poster summary uses the same two names.
 - Every GitHub Action is pinned to a full commit, the workflows can only read the repository except where they publish, and Dependabot watches the workflow actions.
 - The tests run the shared house standards from `house-standards/`, the copy every app in the portfolio carries, with this app's settings in `standards.config.json`. `tests/zz-filtered.R` is gone, since the main test files cover what it checked.

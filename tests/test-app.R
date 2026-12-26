@@ -1893,6 +1893,65 @@ test_that("SH1 a share link carries the settings and reads back the same; bad va
   expect_equal(env$parse_share("?q=%3Cscript%3Ealert(1)%3C%2Fscript%3E")$q, "<script>alert(1)</script>")                  # kept as plain text; it only ever goes into a text box
 })
 
+test_that("SH1b only a real share link is treated as one, and what is read from it goes through the same checks", {
+  link <- "http://127.0.0.1:4187/?q=Elkins%2C%20WV&c=1&r=3&u=km&v=blocks&s=dusk&go=1"
+  expect_true(env$is_share_link(link)); expect_true(env$is_share_link(paste0("  ", link, " "))); expect_true(env$is_share_link("https://maps.example.org/overmaps/?u=mi&q=Ohio"))
+  for (no in list("Elkins, WV", "401 Davis Avenue?", "http://example.org", "http://example.org/?v=speed", "javascript:alert(1)?q=x", "file:///tmp/?q=x", "", NULL, c(link, link),
+                  paste0(link, strrep("a", env$max_link_chars)))) expect_false(env$is_share_link(no), info = substr(paste(no, collapse = " "), 1, 60))
+  st <- env$parse_share(env$share_query(link)); expect_equal(st[c("q", "v", "s")], list(q = "Elkins, WV", v = "blocks", s = "dusk"))
+  expect_null(env$parse_share(env$share_query("http://127.0.0.1:4187/?q=%20"))); expect_equal(names(env$parse_share(env$share_query("http://x.org/?q=Elkins&v=bogus&r=-3"))), c("q", "go"))
+})
+
+test_that("SH5 a link pasted into the place box looks up its place and draws it, and the link itself is never sent anywhere", {
+  calls <- with_stubs(NULL, boundary = st_transform(sq_shape(2500), 4326)); asked <- character(); keep <- env$photon_search
+  env$photon_search <- function(q, ...) { asked <<- c(asked, q); NULL }; withr::defer(env$photon_search <- keep)
+  link <- "http://127.0.0.1:4187/?q=Elkins&c=1&r=1.5&u=mi&v=direction&s=dusk&a=circle&go=1"; out <- list()
+  testServer(env$server, {
+    session$setInputs(units = "km", view = "hierarchy", style = "classic", area = "dim", radius = 3, suggest = TRUE)
+    session$setInputs(typed = list(kind = "place", text = "http://x.org/?q=Elk", t = 1))
+    session$setInputs(query = link, find = 1); session$flushReact()
+    session$setInputs(query = "Elkins", choice = "1", units = "mi", view = "direction", style = "dusk", area = "circle"); session$flushReact()
+    out$radius <<- geo()$radius_m
+    n <- length(calls$geo); session$setInputs(query = "http://x.org/?q=%20", find = 2); session$flushReact(); out$more <<- length(calls$geo) - n
+  })
+  expect_equal(calls$geo, "Elkins"); expect_equal(out$radius, round(1.5 * 1609.344)); expect_length(asked, 0); expect_equal(out$more, 0)
+})
+
+test_that("SH6 the note under the link says how to use it: pasted when the app runs on one computer, opened when it is hosted", {
+  expect_true(all(vapply(c("127.0.0.1", "localhost", "[::1]"), env$is_local_host, TRUE))); expect_false(env$is_local_host("maps.example.org")); expect_false(env$is_local_host(NULL))
+})
+
+test_that("ST1 the figures beside the map are worked out even though their column is folded away while empty", {
+  calls <- with_stubs(NULL); opts <- NULL
+  testServer(env$server, {
+    session$setInputs(query = "Elkins", find = 1, choice = "1", radius = 3, labels = TRUE, style = "classic", view = "hierarchy", area = "circle", locals = FALSE, units = "km", draw = 1)
+    opts <<- outputOptions(output, "stats"); expect_match(as.character(output$stats$html), "stat-value")
+  })
+  src <- paste(readLines(app_file, warn = FALSE), collapse = "\n"); expect_match(src, 'outputOptions(output, "stats", suspendWhenHidden = FALSE)', fixed = TRUE)
+})
+
+test_that("TI1 a poster title is drawn once typing pauses, and a download uses the title as it stands", {
+  calls <- with_stubs(NULL); draws <- 0; keep <- env$make_map; env$make_map <- function(...) { draws <<- draws + 1; keep(...) }; withr::defer(env$make_map <- keep); out <- list()
+  testServer(env$server, {
+    session$setInputs(query = "Elkins", find = 1, choice = "1", radius = 3, labels = TRUE, style = "classic", view = "hierarchy", area = "circle", locals = FALSE, units = "km", format = "png", draw = 1)
+    session$elapse(env$title_pause_ms + 100); built(); draws <<- 0
+    for (t in c("W", "Wh", "Whe", "Wher", "Where")) { session$setInputs(poster_title = t); session$elapse(100); built() }
+    out$typing <<- draws; out$now <<- poster_title_now()
+    invisible(output$download); out$file <<- draws                        # pressed before the pause is over
+    session$elapse(env$title_pause_ms + 100); built(); out$after <<- draws; out$title <<- poster_title()
+  })
+  expect_equal(out$typing, 0); expect_equal(out$now, "Where"); expect_equal(out$file, 1); expect_equal(out$after, 2); expect_equal(out$title, "Where")
+})
+
+test_that("PT1 the app asks for its own port only when it is free and nobody chose another", {
+  withr::local_options(shiny.port = NULL); expect_equal(env$app_options(function(p) TRUE), list(port = env$home_port)); expect_equal(env$app_options(function(p) FALSE), list())
+  withr::local_options(shiny.port = 5555L); expect_equal(env$app_options(function(p) TRUE), list())
+  p <- httpuv::randomPort(host = "127.0.0.1"); expect_true(env$port_is_free(p))
+  s <- httpuv::startServer("127.0.0.1", p, list(call = function(req) list(status = 200L, headers = list(), body = ""))); withr::defer(s$stop()); expect_false(env$port_is_free(p))
+  seen <- NULL; testthat::local_mocked_bindings(runApp = function(...) { seen <<- list(...); invisible() }, .package = "shiny")
+  lenv$run_street_maps("browser"); expect_false("port" %in% names(seen)); lenv$run_street_maps("browser", port = 8080L); expect_equal(seen$port, 8080L)
+})
+
 open_link <- function(link, after = function() NULL) {
   ups <- list()
   rec <- function(nm) function(session, inputId, ...) { a <- list(...); ups[[length(ups) + 1]] <<- c(list(fn = nm, id = inputId), a); invisible() }
@@ -2830,6 +2889,7 @@ test_that("REL1 the version is the same in app.R, DESCRIPTION, CITATION.cff, and
   expect_equal(sub("^Version: *", "", grep("^Version:", readLines(file.path(root_dir, "DESCRIPTION")), value = TRUE)), v)
   expect_equal(gsub("[\" ]", "", sub("^version: *", "", grep("^version:", readLines(file.path(root_dir, "CITATION.cff")), value = TRUE))), v)
   heads <- grep("^## ", readLines(file.path(root_dir, "CHANGELOG.md")), value = TRUE)
+  heads <- setdiff(heads, "## Unreleased")                # changes waiting for a release carry no number yet
   expect_equal(sub("^## *", "", heads[1]), v)
 })
 
@@ -3969,7 +4029,7 @@ test_that("UX6 the app dims U.S.-only maps for a place elsewhere, offers the num
     out$us <<- output$view_avail
     out$alt <<- as.character(output$alt_box$html)
     csv <- output$download_csv; out$csv <<- utils::read.csv(csv, fileEncoding = "UTF-8-BOM")
-    session$setInputs(poster_title = "  My   poster\n", show_summary = FALSE); out$title <<- built()$patches$annotation$title; out$sub <<- built()$patches$annotation$subtitle
+    session$setInputs(poster_title = "  My   poster\n", show_summary = FALSE); session$elapse(env$title_pause_ms + 100); out$title <<- built()$patches$annotation$title; out$sub <<- built()$patches$annotation$subtitle
     out$dl <<- file.size(output$download) > 30000
     session$setInputs(reset = 1)
     session$setInputs(choice = "2"); out$other <<- as.character(output$view_avail$html)

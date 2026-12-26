@@ -50,7 +50,10 @@ make_launcher <- function(mode = c("browser", "popup"), find = find_app_browser,
 
 run_street_maps <- function(mode = c("browser", "popup"), port = NULL, app = "app.R") {
   mode <- match.arg(mode)
-  shiny::runApp(app, host = "127.0.0.1", port = port, launch.browser = make_launcher(mode))
+  # The port is passed on only when one was asked for. Otherwise app.R uses its own fixed port, which is what keeps saved settings from one start to the next.
+  args <- list(app, host = "127.0.0.1", launch.browser = make_launcher(mode))
+  if (!is.null(port)) args$port <- port
+  do.call(shiny::runApp, args)
 }
 
 if (sys.nframe() == 0) {                                 # only when run as a script, not when sourced

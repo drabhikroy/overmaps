@@ -28,6 +28,7 @@ Imports:
     glue,
     patchwork,
     httr2,
+    httpuv,
     ragg,
     jsonlite,
     stringi,
