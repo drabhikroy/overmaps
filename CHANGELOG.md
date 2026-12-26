@@ -1,20 +1,10 @@
 # Changelog
 
-## Unreleased
-
-- The figures beside the map are back, and so are the details of a street you click. The column that holds them stayed folded away, because it was only filled once it was showing.
-- A share link now works for another person. They paste it into the place box of their own copy of Overmaps and press Find. The link used to need the computer it was made on.
-- Overmaps opens at the same address each time, so Remember my settings and the light or dark choice are still there the next time you start it.
-- A poster title is drawn once you pause, not at every few letters. Download always uses the title as it stands.
-- The map statistics say Junctions per square mile or kilometer, and On the grid for the share of streets running within 10 degrees of north to south or east to west. The poster summary uses the same two names.
-- Every GitHub Action is pinned to a full commit, the workflows can only read the repository except where they publish, and Dependabot watches the workflow actions.
-- The tests run the shared house standards from `house-standards/`, the copy every app in the portfolio carries, with this app's settings in `standards.config.json`. `tests/zz-filtered.R` is gone, since the main test files cover what it checked.
-
-## 1.1.0
+## 1.2.0
 
 - The Current maps picker groups its sixteen map types under four headings and tags the four U.S.-only ones. For a place outside the United States, those four are dimmed with a note.
 - Print is a fourth look: a white sheet with Classic's colors and lighter shading, to save ink on a home printer.
-- A poster can have its own title, and the summary line can be hidden. The source note always stays.
+- A poster can have its own title, and the summary line can be hidden. The source note always stays. The map is redrawn once you pause typing, and Download always uses the title as it stands.
 - Numbers (CSV) saves the figures behind a map as a spreadsheet, and Alt text for this map offers a description ready to copy.
 - Settings lists the street downloads and Census jobs files saved on this computer, with a Clear button for each. The first Commuting map for a state names the state and the size of its download.
 - `check_data.R` checks that the Census, FEMA, LODES, and Overpass services still answer in the form the app expects.
@@ -25,6 +15,15 @@
 - Parking and Food access are two new map types that use OpenStreetMap only, so they work for any place. Parking draws the lots and above-ground garages volunteers have mapped, with their share of the map; street-side spaces and underground garages are left out. Food access colors every street by the walk along the streets to the nearest cafe, restaurant, supermarket, bakery, or other food place, in fixed classes of 400 meters (about five minutes) or a quarter mile, and reports how much street is within a five minute walk. Both share one extra download, made only when either is chosen, and say plainly that unmapped places are not counted. Compare places works in both.
 - Population and Housing are two new map types for places in the United States. They shade the 2020 Census block groups by residents or housing units per square kilometer (or square mile), on fixed classes so any two places compare fairly, with the streets drawn over the shading and a legend of seven classes. The Census Bureau's TIGERweb service is asked once per place, only when one of these maps is chosen, and receives only the map's bounding box. Outside the United States, or when the service does not answer, the map draws the streets alone and says so. Compare places works in both.
 - Ancient cities now show a published population estimate for the five sites that have a citable one (Ostia Antica, Knossos, Teotihuacan, Angkor, and Great Zimbabwe), in the note beside the map and in the map caption, always as an estimate with its period and source. The references are in data/README.md.
+- The figures beside the map are back, and so are the details of a street you click. The column that holds them stayed folded away, because it was only filled once it was showing.
+- A share link now works for another person. They paste it into the place box of their own copy of Overmaps and press Find. The link used to need the computer it was made on.
+- Overmaps opens at the same address each time, so Remember my settings and the light or dark choice are still there the next time you start it.
+- The map statistics say Junctions per square mile or kilometer, and On the grid for the share of streets running within 10 degrees of north to south or east to west. The poster summary uses the same two names.
+- Every GitHub Action is pinned to a full commit, the workflows can only read the repository except where they publish, and Dependabot watches the workflow actions.
+- The tests run the shared house standards from `house-standards/`, the copy every app in the portfolio carries, with this app's settings in `standards.config.json`. `tests/zz-filtered.R` is gone, since the main test files cover what it checked.
+
+## 1.1.0
+
 - Expand no longer disappears from the header on Egyptian desert and Ancient cities. The tabs that switch between the three sets of historical maps were being read as a change of page.
 - When a server's quick status check fails, the next pass goes straight to the real request instead of failing on the same check again, and the log in the console now shows the whole reason a server failed rather than the first 120 characters.
 - The dark page dims the Home map and darkens the Home cards, the Help panel, the Help topic tabs, and the place card that appears after a place is found. The page theme never changes a map's look.

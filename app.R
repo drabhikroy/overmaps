@@ -22,7 +22,7 @@ library(patchwork)       # attached so the | and / layout operators work on a fr
 library(httr2)
 
 # ---- Settings ---------------------------------------------------------------
-OVERMAPS_VERSION <- "1.1.0"      # keep in step with DESCRIPTION, CITATION.cff, and the newest CHANGELOG.md section; a test checks all four
+OVERMAPS_VERSION <- "1.2.0"      # keep in step with DESCRIPTION, CITATION.cff, and the newest CHANGELOG.md section; a test checks all four
 max_radius_km <- 50         # the absolute largest radius; the slider offers only a range suited to the chosen place
 min_radius_km <- 0.5
 full_detail_km <- 6         # up to this radius every street is downloaded; beyond it the map keeps main streets only, so it stays fast
