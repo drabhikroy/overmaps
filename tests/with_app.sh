@@ -6,6 +6,6 @@ RSCRIPT="${RSCRIPT:-Rscript}"
 pkill -f demo_app.R 2>/dev/null; sleep 1
 "$RSCRIPT" tests/demo_app.R > tests/demo_app.log 2>&1 &
 APP=$!
-for i in $(seq 1 40); do curl -s -o /dev/null http://127.0.0.1:8765/ && break; sleep 1; done
+for i in $(seq 1 150); do curl -s -o /dev/null http://127.0.0.1:8765/ && break; sleep 1; done
 "$@"; RC=$?
 kill $APP 2>/dev/null; exit $RC

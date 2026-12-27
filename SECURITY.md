@@ -16,13 +16,15 @@ Overmaps runs on the machine that starts it. It keeps no account and writes no t
 
 Suggestions can be turned off on the Settings page. Nothing else about you is sent.
 
-Four things are worth knowing.
+Five things are worth knowing.
 
 A share link contains the place or address you typed, so check it before you pass it on. When someone pastes a link into the place box, the address in front of the question mark is never opened, and only the map choices after it are read.
 
 The app listens only on your own computer, at `127.0.0.1` and port 4187 when that port is free. Other computers cannot reach it.
 
 Saved settings are optional. When on, they are kept in your browser under one key, `overmaps.settings`, and they never include the address.
+
+Maps you save on My maps are kept in a `my_maps` folder beside the other saved data. Each file holds the place or address you typed, so check it before you send one. A map file from someone else is read as settings and a PNG picture only. Its text is shown as plain text, and nothing in it is run.
 
 Downloaded street data is cached on your computer in a `roads_cache` folder, keyed by numeric coordinates. A download log, a CSV file with no place names, is kept in the folder named by `STREET_MAPS_DATA` if set, and otherwise in your R user data folder. You can point the app at other Overpass servers with `STREET_MAPS_OVERPASS`, and at a different data folder with `OVERMAPS_DATA`.
 

@@ -2,7 +2,20 @@
 
 ## 1.2.0
 
-- The Current maps picker groups its sixteen map types under four headings and tags the four U.S.-only ones. For a place outside the United States, those four are dimmed with a note.
+- My maps is a new page. Save keeps a map with a small picture, and one press opens it again with the same place, size, map type, look, shape, and title. Send saves it as a small file for someone else, and Open a map file opens one.
+- The map can be a circle, a square, or a full page, and the sheet can stand upright or lie sideways. A4 and A3 join the print sizes. The figures count only the streets the shape shows.
+- Place report (PDF) makes one printed page with four maps of a place, a sentence on each, and its figures.
+- Map data saves the streets on the map with their names and tags as GeoPackage or GeoJSON, for QGIS, ArcGIS, or R.
+- Downloads from OpenStreetMap run beside the app instead of holding it up. A card says what is being downloaded and when another server is tried, and Cancel stops it. This uses the callr package, which `install.R` now installs.
+- Home has a search box, so a map is one step away, and it shows real maps to press instead of two cards. Four cities to try sit under the box.
+- The Current maps panel is much shorter. The place stays at the top, the choices are on three tabs (Map, Style, and Export), and Draw map and Download are always in view at the bottom.
+- The sixteen map types each have an icon of what they show, four to a row, and only the one chosen is described. The four headings are still there for screen readers.
+- A map draws by itself once a place is found. Draw map is still there to try again.
+- The map on screen can be zoomed with the wheel, a pinch, the plus and minus buttons, or the keyboard, and dragged to move it. Map shows the drawing close up, and Poster shows the whole sheet. Clicking the map no longer opens a second full view.
+- Next to other cities sets the street network figures of a place beside Calcutta, Dublin, Lawrence (Kansas), and Bloomington (Indiana). `data-raw/build_city_comparison.R` measures the four cities and saves them in `data/city_comparison.csv`.
+- On a phone the order is the place, the map, the tabs, and then the figures. Before, the map came after every choice.
+- Changing the map type draws the map once instead of twice, so it is quicker.
+- Junctions are counted the same way whichever version of the GEOS library is installed. Version 3.15 joins streets that meet end to end, which missed junctions at the ends of bridges and made Food access and Transit access coarser.
 - Print is a fourth look: a white sheet with Classic's colors and lighter shading, to save ink on a home printer.
 - A poster can have its own title, and the summary line can be hidden. The source note always stays. The map is redrawn once you pause typing, and Download always uses the title as it stands.
 - Numbers (CSV) saves the figures behind a map as a spreadsheet, and Alt text for this map offers a description ready to copy.

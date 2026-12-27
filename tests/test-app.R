@@ -1837,6 +1837,130 @@ test_that("N9 a bridge or tunnel crossing a street is not a junction, but a brid
   expect_equal(env$is_grade_separated(x), c(TRUE, FALSE)); expect_equal(env$is_grade_separated(flat), FALSE)
 })
 
+test_that("N11 lines that meet end to end stay separate pieces, a bridge that starts mid-block is a junction, and nothing is lost by cutting", {
+  g <- function(...) st_geometry(mk_lines(...))
+  two <- g(c(-200, 0, 0, 0), c(0, 0, 200, 0)); expect_length(env$cut_lines(two), 2)
+  expect_length(env$cut_lines(g(c(-200, 0, 200, 0), c(0, -200, 0, 200))), 4); expect_length(env$cut_lines(g(c(0, 0, 100, 0))), 1)
+  loop <- g(c(0, 0, 100, 0, 100, 100, 0, 100, 0, 0)); expect_equal(sum(as.numeric(st_length(env$cut_lines(loop)))), 400)
+  run <- mk_lines(c(0, 0, 100, 0), c(100, 0, 200, 0), c(200, 0, 300, 0)); expect_equal(sort(as.numeric(st_length(env$cut_streets(run)))), rep(100, 3))
+  l <- demo_lines_prepped(); u <- suppressWarnings(st_cast(st_union(st_geometry(l)), "LINESTRING")); pc <- env$cut_lines(st_geometry(l))
+  expect_equal(sum(as.numeric(st_length(pc))), sum(as.numeric(st_length(u))), tolerance = 1e-9); expect_gte(length(pc), length(u)); expect_equal(st_crs(pc), st_crs(l))
+})
+
+test_that("CC1 the comparison reads only a complete file, follows the units, names every city in words, and is left out when there is nothing to compare", {
+  f <- tempfile(fileext = ".csv"); writeLines(c('"city","junctions_per_km2","dead_end_share","one_way_share","order","radius_km","taken"', '"Dublin",100,0.4,0.2,0.05,5,"2026-12-26"', '"Lawrence, Kansas",50,0.2,NA,0.7,5,"2026-12-26"'), f)
+  d <- env$read_comparison(f); expect_equal(d$city, c("Dublin", "Lawrence, Kansas")); expect_null(env$read_comparison(tempfile()))
+  bad <- tempfile(); writeLines(c("city,order", "Dublin,1"), bad); expect_null(env$read_comparison(bad))
+  net <- list(int_per_km2 = 75, dead_share = 0.3, oneway_share = 0.1, order = 0.5)
+  km <- as.character(env$comparison_scales(net, "Elkins, West Virginia", "km", d)); mi <- as.character(env$comparison_scales(net, "Elkins, West Virginia", "mi", d))
+  expect_equal(lengths(regmatches(km, gregexpr('class="scale"', km, fixed = TRUE))), 4L); expect_match(km, "Lawrence, Kansas 50; Dublin 100", fixed = TRUE); expect_match(km, "Junctions per square km. Elkins, West Virginia: 75.", fixed = TRUE)
+  expect_match(mi, paste0("Dublin ", round(100 * 1.609344^2)), fixed = TRUE); expect_match(mi, "within 3.1 miles", fixed = TRUE); expect_match(km, "within 5 km", fixed = TRUE)
+  one <- as.character(env$comparison_scales(modifyList(net, list(oneway_share = NA_real_)), "X", "km", d)); expect_false(grepl("One-way streets", one, fixed = TRUE))
+  expect_null(env$comparison_scales(NULL, "X", "km", d)); expect_null(env$comparison_scales(net, "X", "km", NULL))
+})
+
+test_that("LY1 every map type has its own icon, the panel holds the place, three tabs and the two buttons, and Home offers a search box and real maps", {
+  root <- dirname(normalizePath(app_file)); files <- file.path(root, "www", "icons", "types", paste0(names(env$views), ".svg")); expect_true(all(file.exists(files)))
+  expect_false(anyDuplicated(vapply(files, function(f) paste(readLines(f, warn = FALSE), collapse = ""), "")) > 0)
+  ui <- as.character(env$ui(NULL)); at <- function(x) regexpr(x, ui, fixed = TRUE)[[1]]
+  pos <- vapply(c('id="query"', 'id="side_tab"', 'id="view"', 'id="style"', 'id="format"', 'id="draw"', 'id="map"'), at, 1); expect_true(all(pos > 0)); expect_false(is.unsorted(pos))
+  for (id in c("draw", "download", "query", "view", "radius")) expect_equal(lengths(regmatches(ui, gregexpr(paste0('id="', id, '"'), ui, fixed = TRUE))), 1L, info = id)
+  home <- as.character(env$home_page()); expect_match(home, 'id="home_q"', fixed = TRUE)
+  pics <- regmatches(home, gregexpr('samples/[a-z]+[.]jpg', home))[[1]]; expect_length(pics, 7); expect_true(all(file.exists(file.path(root, "www", pics))))
+  for (k in c("Dublin", "Calcutta", "Lawrence", "Bloomington")) expect_match(home, paste0(">", k, "<"), fixed = TRUE)
+})
+
+test_that("LY2 a sample on Home fills in its place, map type and look and draws, and an unknown one is ignored", {
+  calls <- with_stubs(NULL); out <- list()
+  testServer(env$server, {
+    session$setInputs(query = "", find = 0, choice = "1", radius = 3, labels = TRUE, style = "classic", view = "hierarchy", area = "circle", locals = FALSE, units = "km")
+    session$setInputs(go_sample = list(place = "Atlantis", view = "nature", style = "mono")); out$none <<- is.null(tryCatch(places(), error = function(e) NULL))
+    session$setInputs(go_sample = list(place = "Morgantown", view = "nature", style = "classic")); session$flushReact(); out$drawn <<- !is.null(tryCatch(geo(), error = function(e) NULL))
+  })
+  expect_true(out$none); expect_true(out$drawn)
+})
+
+frame_fixture <- function() {
+  l <- demo_lines_prepped(); cm <- env$center_of(lon0, lat0, crs0); clip <- st_buffer(cm, 3000 * 0.988)
+  list(lines = l, place = "Elkins, West Virginia", lon = lon0, lat = lat0, radius_m = 3000L, crs_m = crs0, shape = NULL, inside = NULL, detail = "all", center_txt = NULL, net = env$network_stats(l, env$segments_of(l), clip, as.numeric(st_area(clip)) / 1e6, 90))
+}
+
+test_that("SP1 a square and a full page fit inside the circle, have the sheet's proportions, and count only the streets they show", {
+  g <- frame_fixture(); cm <- env$center_of(lon0, lat0, crs0)
+  sq <- env$apply_frame(g, "square"); bb <- st_bbox(sq$shape); w <- unname(bb["xmax"] - bb["xmin"]); h <- unname(bb["ymax"] - bb["ymin"])
+  expect_equal(w, h, tolerance = 1e-9); expect_equal(w, 3000 * 0.99 * sqrt(2), tolerance = 1e-6); expect_true(as.logical(st_covers(st_buffer(cm, 3000), sq$shape)))
+  expect_lt(sum(sq$lines$km), sum(g$lines$km)); expect_equal(sum(sq$lines$km), sum(as.numeric(st_length(sq$lines))) / 1000); expect_true(all(lengths(st_covered_by(sq$lines, st_buffer(sq$shape, 0.01))) == 1))
+  for (turn in c("upright", "sideways")) for (key in c("8x10", "A3")) {
+    s <- env$sheet_size("page", turn, key); f <- attr(env$frame_shape(cm, 3000, "page", s), "frame"); expect_equal(f$w / f$h, (s[1] - 2 * env$page_edge) / (s[2] - env$page_edge - env$page_band()), tolerance = 1e-9)
+    expect_equal(sqrt(f$w^2 + f$h^2) / 2, 3000 * 0.99, tolerance = 1e-9); expect_equal(min(s), 8)
+  }
+  expect_identical(env$apply_frame(g, "circle"), g); city <- g; city$shape <- st_buffer(cm, 500); expect_identical(env$apply_frame(city, "square"), city)      # city limits keep their outline
+  expect_false(identical(env$frame_key(env$frame_shape(cm, 3000, "page", c(8, 10))), env$frame_key(env$frame_shape(cm, 3000, "page", c(10, 8))))); expect_equal(env$frame_key(NULL), "circle")
+})
+
+test_that("SP2 shaped maps say what they cover, never call it the city limits, and draw upright and sideways", {
+  g <- env$apply_frame(frame_fixture(), "square"); vd <- env$view_data("hierarchy", g$lines, g$radius_m, env$center_of(lon0, lat0, crs0), g$shape)
+  expect_match(vd$subtitle, "in a square 4.2 km wide around the center", fixed = TRUE); expect_match(env$fig_alt("Elkins", vd, 3000), "around the center of Elkins", fixed = TRUE)
+  for (cs in list(list("square", "sideways"), list("page", "upright"), list("page", "sideways"))) {
+    s <- env$sheet_size(cs[[1]], cs[[2]]); k <- env$apply_frame(frame_fixture(), cs[[1]], s)
+    p <- env$make_map(k$lines, k$place, k$lon, k$lat, k$radius_m, k$crs_m, shape = k$shape, sheet = s, turn = cs[[2]]); f <- tempfile(fileext = ".png"); at <- env$map_panel(p, "classic", size = s, dpi = 50, file = f)
+    expect_equal(dim(png::readPNG(f))[2:1], s * 50); expect_true(at$x1 > at$x0 && at$y1 > at$y0 && at$x0 >= 0 && at$x1 <= 1.001); expect_false(grepl("city limits", p$patches$annotation$caption %||% "", fixed = TRUE))
+    fr <- attr(k$shape, "frame"); expect_equal((at$x1 - at$x0) * s[1] / ((at$y1 - at$y0) * s[2]), fr$w / fr$h, tolerance = 0.02)
+  }
+  expect_equal(env$print_plan("A4", "png", "300", "sideways")$size_in, c(11.69, 8.27)); expect_equal(env$print_plan("8x10", "png", "300", "sideways")$px, c(3000, 2400))
+  expect_match(env$print_note_text("png", "8x10", "300", "sideways"), "10 \u00d7 8 inches", fixed = TRUE)
+})
+
+test_that("SP3 a shaped map asks for the circle's own download", {
+  sh <- env$frame_shape(env$center_of(lon0, lat0, crs0), 3000, "square"); expect_equal(env$roads_request(lon0, lat0, 3000L, crs0, sh, "nature")$cache, env$roads_request(lon0, lat0, 3000L, crs0, NULL, "nature")$cache)
+  expect_false(identical(env$roads_request(lon0, lat0, 3000L, crs0, st_buffer(env$center_of(lon0, lat0, crs0), 500))$cache, env$roads_request(lon0, lat0, 3000L, crs0)$cache))
+})
+
+test_that("GD1 map data keeps every street, its tags and its source, and both formats read back in longitude and latitude", {
+  g <- frame_fixture(); g$inside <- st_buffer(env$center_of(lon0, lat0, crs0), 1500); f <- tempfile(fileext = ".gpkg"); env$write_map_data(g, f, "gpkg"); lay <- st_layers(f)$name; expect_setequal(lay, c("streets", "map_area", "city_limits"))
+  x <- st_read(f, "streets", quiet = TRUE); expect_equal(nrow(x), nrow(g$lines)); expect_equal(sum(x$length_m) / 1000, sum(g$lines$km), tolerance = 1e-3); expect_true(all(grepl("OpenStreetMap", x$source))); expect_equal(st_crs(x)$epsg, 4326L)
+  j <- tempfile(); env$write_map_data(g, j, "geojson"); y <- st_read(j, quiet = TRUE); expect_equal(nrow(y), nrow(g$lines)); expect_true(all(abs(st_bbox(y)[c(1, 3)] - lon0) < 0.1)); expect_equal(as.numeric(st_area(st_read(f, "map_area", quiet = TRUE))) / 1e6, pi * 9, tolerance = 0.01)
+})
+
+test_that("PR1 the place report has four maps and stands in for a download that did not arrive", {
+  expect_equal(env$report_views(list(nature = 1, active = 1)), c("hierarchy", "nature", "blocks", "active")); expect_equal(env$report_views(list()), c("hierarchy", "direction", "blocks", "speed"))
+  p <- env$place_report(frame_fixture(), "print", "mi", list(), "A <b>title</b>"); expect_equal(p$patches$annotation$title, "A <b>title</b>"); expect_match(p$patches$annotation$subtitle, " mi of the center", fixed = TRUE); expect_match(gsub("\n", " ", p$patches$annotation$caption), "OpenStreetMap contributors (ODbL)", fixed = TRUE)
+  f <- tempfile(); env$draw_figure(p, f, "pdf", "print", size = env$report_size); expect_equal(rawToChar(readBin(f, "raw", 4)), "%PDF")
+})
+
+test_that("MM1 a saved map reads back, and a damaged, oversized or hostile file gives nothing it should not", {
+  d <- tempfile(); dir.create(d); x <- list(app = "Overmaps", version = "1.2.0", saved = "2026-12-27 10:00", place = "Elkins", size = "3 km", settings = "?q=Elkins&v=nature&fr=square&tn=sideways&pt=My%20town&ss=0&ps=A3&go=1", picture = "iVBORw0KGgo=")
+  id <- env$write_map_file(x, d); m <- env$list_maps(d); expect_equal(names(m), id); expect_equal(m[[1]]$settings, x$settings); expect_true(env$map_id_ok(id)); expect_equal(basename(env$map_file_path(id, d)), paste0(id, ".overmap"))
+  st <- env$parse_share(m[[1]]$settings); expect_equal(st[c("fr", "tn", "pt", "ss", "ps")], list(fr = "square", tn = "sideways", pt = "My town", ss = FALSE, ps = "A3"))
+  for (bad in list("../../etc/passwd", "a/b", "", NA, c("aaaaaaaaa", "bbbbbbbbb"), NULL, "x')};alert(1)")) expect_null(env$map_file_path(bad, d))
+  try_file <- function(txt) { f <- tempfile(); writeLines(txt, f); env$read_map_file(f) }
+  expect_null(try_file("not json")); expect_null(try_file('{"app":"Other","settings":"?q=a"}')); expect_null(try_file('{"app":"Overmaps","settings":"?v=nature"}')); expect_null(try_file('{"app":"Overmaps","settings":["?q=a","?q=b"]}')); expect_null(try_file(strrep("x", env$max_map_file + 10)))
+  h <- try_file('{"app":"Overmaps","settings":"?q=Elkins&v=zzz&fr=star","place":"<script>x</script>","picture":"javascript:alert(1)"}'); expect_null(h$picture); expect_null(env$parse_share(h$settings)$fr)
+  card <- as.character(env$my_map_card(id, h)); expect_false(grepl("<script>", card, fixed = TRUE)); expect_match(card, "&lt;script&gt;", fixed = TRUE)
+})
+
+test_that("MM2 a link carries the shape, and only a saved map carries the title and size", {
+  inp <- list(query = "Elkins", radius = 3, units = "km", view = "blocks", style = "mono", area = "dim", frame = "page", turn = "sideways", poster_title = " My\ntown ", show_summary = FALSE, print_size = "A3")
+  a <- env$share_params(inp, 1L); expect_equal(a$fr, "page"); expect_equal(a$tn, "sideways"); expect_null(a$pt); b <- env$share_params(inp, 1L, full = TRUE); expect_equal(b$pt, "My town"); expect_equal(b$ss, 0L); expect_equal(b$ps, "A3")
+  expect_equal(env$parse_share(env$share_query(env$share_url(b)))[c("fr", "tn", "pt", "ps")], list(fr = "page", tn = "sideways", pt = "My town", ps = "A3")); inp$frame <- "circle"; inp$turn <- "upright"; expect_null(env$share_params(inp, 1L)$fr); expect_null(env$share_params(inp, 1L)$tn)
+})
+
+test_that("BG1 downloads are made in place unless the second process is switched on, and that process hands back a plain result", {
+  expect_false(env$fetch_env$background); expect_error(env$wait_for_streets(), class = "overmaps_wait"); expect_error(env$wait_for_streets(), class = "shiny.output.cancel")
+  expect_match(env$fetch_words("x", 1, 2), "few seconds"); expect_match(env$fetch_words("x", 1, 40), "slow today"); expect_match(env$fetch_words("x", 2, 40), "second one"); expect_match(env$fetch_words("x", 3, 40), "first 2 servers")
+  keep <- if (exists(".overmaps", envir = globalenv())) get(".overmaps", envir = globalenv()); on.exit(if (is.null(keep)) rm(".overmaps", envir = globalenv()) else assign(".overmaps", keep, envir = globalenv()))
+  note <- tempfile(); fake <- new.env(); assign(".overmaps", fake, envir = globalenv())
+  fake$fetch_roads <- function(lon, lat, radius_m, crs_m, shape, detail, on_try) { on_try(2, 4, "https://maps.example.org/api", 60); 1 }; expect_equal(env$worker_fetch(list(), note), list(ok = TRUE)); expect_equal(readLines(note), c("2", "maps.example.org"))
+  fake$fetch_roads <- function(...) stop("busy"); expect_equal(env$worker_fetch(list(), note), list(ok = FALSE, message = "busy"))
+  skip_if_not_installed("callr"); w <- env$new_worker(dirname(normalizePath(app_file))); on.exit(w$kill(), add = TRUE); t0 <- Sys.time(); while (w$get_state() == "busy" && Sys.time() - t0 < 60) if (w$poll_process(500) == "ready") m <- w$read()
+  expect_null(m$error); expect_true(m$result); expect_true(w$run(function() is.function(get(".overmaps", envir = globalenv())$fetch_roads)))
+})
+
+test_that("VD1 a summary that opens with less than 1% starts with a capital letter", {
+  l <- demo_lines_prepped(); l$lit_tag <- FALSE; l$lit_tag[1] <- TRUE; vd <- env$view_data("lights", l, 3000, env$center_of(lon0, lat0, crs0), lights = list(ways = NULL, lamps = NULL))
+  expect_false(grepl("^[a-z]", vd$subtitle)); expect_type(vd$subtitle, "character")
+})
+
 test_that("N10 the one-way share counts length tagged one-way in either direction, and says n/a when nothing is known", {
   l <- mk_lines(c(0, 0, 100, 0), c(0, 10, 300, 10), c(0, 20, 100, 20), c(0, 30, 100, 30)); l$km <- c(0.1, 0.3, 0.1, 0.1); l$oneway <- c("yes", "-1", "no", NA)
   expect_equal(env$oneway_share(l), 0.4 / 0.6); l$oneway <- NULL; expect_true(is.na(env$oneway_share(l)))
@@ -2136,7 +2260,7 @@ test_that("PS1 each print size keeps an 8 inch layout, the right paper shape, an
   expect_equal(env$print_plan("8x10")$px, c(2400, 3000)); expect_equal(env$print_plan("11x14")$px, c(3300, 4200)); expect_equal(env$print_plan("16x20")$dpi, 300); expect_lt(env$print_plan("24x30")$dpi, 300)
   expect_equal(env$print_plan("18x24")$layout[2], 10.6666667, tolerance = 1e-6)                                  # 0.75 paper is a taller layout, not a stretched one
   expect_equal(env$print_plan("nonsense")$px, c(2400, 3000)); expect_true(is.na(env$print_plan("11x14", "pdf")$dpi)); expect_equal(env$print_plan("11x14", "svg")$size_in, c(11, 14))
-  expect_equal(as.numeric(env$print_sizes[["8x10"]]), c(8, 10)); expect_true(all(unlist(lapply(env$print_sizes, function(z) z[1] / z[2])) >= 0.75 & unlist(lapply(env$print_sizes, function(z) z[1] / z[2])) <= 0.8))
+  expect_equal(as.numeric(env$print_sizes[["8x10"]]), c(8, 10)); expect_true(all(unlist(lapply(env$print_sizes, function(z) z[1] / z[2])) >= 0.7 & unlist(lapply(env$print_sizes, function(z) z[1] / z[2])) <= 0.8))
 })
 
 test_that("PS2 a PNG at a larger print size has the pixels for that size and the same picture, scaled, not a bigger canvas with small type", {
@@ -2339,7 +2463,7 @@ test_that("BW2 separate paths are classified, crossings are dropped, everything 
   small <- env$prep_paths(bw_paths(), lon0, lat0, 450, crs0); expect_lt(sum(small$km), sum(p$km)); expect_equal(max(small$km) * 1000 <= 2 * 450 * 0.988 + 1, TRUE)
   expect_null(env$prep_paths(list(osm_lines = NULL), lon0, lat0, 3000, crs0)); expect_null(env$prep_paths(fixture_roads(), lon0, lat0, 3000, crs0))   # streets only: no paths
   cw <- bw_paths(); cw$osm_lines <- cw$osm_lines[cw$osm_lines$footway %in% "crossing", ]; expect_null(env$prep_paths(cw, lon0, lat0, 3000, crs0))
-  expect_true("paths" %in% names(formals(env$view_data))); expect_equal(env$detail_classes("paths"), env$path_hw); expect_false(any(env$path_hw %in% env$hw))
+  expect_true("paths" %in% names(formals(env$view_data_for))); expect_equal(env$detail_classes("paths"), env$path_hw); expect_false(any(env$path_hw %in% env$hw))
 })
 
 test_that("BW3 the Bike & walk numbers add up and the text is honest about what tags mean", {
@@ -3365,7 +3489,7 @@ test_that("CR4 EPS is a file type, vector files offer only Vector for resolution
 test_that("TX1 title, subtitle and caption boxes have a fixed width so a wrapped title keeps its height", {
   expect_equal(as.numeric(grid::convertWidth(env$text_box_w, "in")), 8 - 2 * 34 / 72)
   src <- strsplit(read_root("app.R"), "\n")[[1]]
-  n_box <- sum(grepl("element_textbox_simple\\(", src)); n_fixed <- sum(grepl("element_textbox_simple\\(width = text_box_w, hjust = 0.5,", src))
+  n_box <- sum(grepl("element_textbox_simple\\(", src)); n_fixed <- sum(grepl("element_textbox_simple\\(width = (text_box_w|grid::unit\\(3.45, \"in\"\\)), hjust = 0.5,", src))      # the place report has narrower columns
   expect_gte(n_box, 9); expect_equal(n_fixed, n_box)
 })
 

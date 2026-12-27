@@ -16,7 +16,7 @@ if (file.access(user_library, 2) != 0L) {
 .libPaths(unique(c(user_library, .libPaths())))
 
 core <- c("shiny", "bslib", "sf", "osmdata", "dplyr", "tidyr", "purrr", "tibble", "stringr", "ggplot2", "ggtext",
-          "showtext", "sysfonts", "glue", "patchwork", "httr2", "httpuv", "ragg", "jsonlite", "stringi", "rlang")
+          "showtext", "sysfonts", "glue", "patchwork", "httr2", "httpuv", "callr", "ragg", "jsonlite", "stringi", "rlang")
 testing <- c("testthat", "withr", "xml2", "base64enc", "commonmark", "png")
 
 repos <- getOption("repos")

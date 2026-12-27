@@ -29,6 +29,7 @@ Imports:
     patchwork,
     httr2,
     httpuv,
+    callr,
     ragg,
     jsonlite,
     stringi,

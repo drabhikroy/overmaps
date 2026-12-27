@@ -1,0 +1,5 @@
+"city","junctions_per_km2","dead_end_share","one_way_share","order","radius_km","taken"
+"Calcutta",150,0.3,0.12,0.1,5,"2000-01-01"
+"Dublin",90,0.45,0.25,0.05,5,"2000-01-01"
+"Lawrence, Kansas",60,0.25,0.08,0.7,5,"2000-01-01"
+"Bloomington, Indiana",55,0.35,0.1,0.45,5,"2000-01-01"

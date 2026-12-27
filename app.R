@@ -895,15 +895,21 @@ ancient_hw <- c(hw, path_hw, "track", "service", "living_street", "road", "bridl
 detail_classes <- function(detail) switch(detail, ancient = ancient_hw, paths = path_hw, all = hw, main = hw[grepl("^(motorway|trunk|primary|secondary|tertiary)", hw)],
                                           major = hw[grepl("^(motorway|trunk|primary|secondary)", hw)], hw)
 
-fetch_roads <- function(lon, lat, radius_m, crs_m, shape = NULL, on_try = NULL, detail = "all") {
+# Where a download is kept, and the box it covers. A square or a full page is cut from the circle, so it uses the circle's download.
+roads_request <- function(lon, lat, radius_m, crs_m, shape = NULL, detail = "all") {
   detail <- if (isTRUE(detail %in% c("all", "main", "major", "paths", "ancient", "lights", "nature", "places", "transit", "site"))) detail else "all"
+  if (!is.null(frame_of(shape))) shape <- NULL
   center <- st_sfc(st_point(c(lon, lat)), crs = 4326)
   area <- if (is.null(shape)) st_buffer(st_transform(center, crs_m), radius_m + 100) else st_buffer(shape, 100)
   bb <- area |> st_transform(4326) |> st_bbox()
   key <- if (is.null(shape)) sprintf("roads_%.4f_%.4f_%d%s.rds", lon, lat, radius_m, if (detail == "all") "" else paste0("_", detail))
          else sprintf("roads_city_%.4f_%.4f_%.4f_%.4f%s.rds", bb[["xmin"]], bb[["ymin"]], bb[["xmax"]], bb[["ymax"]], if (detail == "all") "" else paste0("_", detail))
-  cache <- file.path(roads_cache_dir(), key)
-  if (file.exists(cache) && as.numeric(difftime(Sys.time(), file.mtime(cache), units = "days")) < cache_max_days) {
+  list(detail = detail, area = area, bb = bb, cache = file.path(roads_cache_dir(), key))
+}
+roads_saved <- function(cache) file.exists(cache) && as.numeric(difftime(Sys.time(), file.mtime(cache), units = "days")) < cache_max_days
+fetch_roads <- function(lon, lat, radius_m, crs_m, shape = NULL, on_try = NULL, detail = "all") {
+  rq <- roads_request(lon, lat, radius_m, crs_m, shape, detail); detail <- rq$detail; area <- rq$area; bb <- rq$bb; cache <- rq$cache
+  if (roads_saved(cache)) {
     hit <- tryCatch(readRDS(cache), error = function(e) NULL)
     if (!is.null(hit)) return(hit)
   }
@@ -1168,12 +1174,32 @@ walk_scheme <- function(u = unit_env$u) {
                               mins = c(5, 10, 15, 20), max_txt = "1 mile")
   else list(breaks_m = c(400, 800, 1200, 1600), labels = c("Up to 400 m", "400 to 800 m", "800 m to 1.2 km", "1.2 to 1.6 km", "Over 1.6 km or none"), mins = c(5, 10, 15, 20), max_txt = "1.6 km")
 }
+# Cut lines where they cross and wherever one of them ends. Newer GEOS versions join two lines that meet end to end into one, which hid the junction of a bridge
+# with the street it starts from and turned a run of blocks into a single piece, so the joined lines are cut again at the ends they had. `ends` adds the ends of
+# other lines, such as the bridges, which are never cut against the streets below them.
+line_ends <- function(g) {
+  m <- st_coordinates(st_cast(g, "LINESTRING")); if (nrow(m) == 0) return(character(0)); id <- m[, ncol(m)]
+  unique(paste(round(m[, 1], 2), round(m[, 2], 2))[!duplicated(id) | !duplicated(id, fromLast = TRUE)])
+}
+cut_lines <- function(g, ends = NULL) {
+  u <- suppressWarnings(st_cast(st_union(g), "LINESTRING")); u <- u[!st_is_empty(u)]; if (length(u) == 0) return(u)
+  m <- st_coordinates(u); id <- m[, "L1"]; n <- nrow(m)
+  inner <- duplicated(id) & duplicated(id, fromLast = TRUE)
+  cut <- inner & paste(round(m[, 1], 2), round(m[, 2], 2)) %in% unique(c(line_ends(g), ends))
+  if (!any(cut)) return(u)
+  at <- rep(seq_len(n), 1L + cut); second <- duplicated(at)                    # a cut point ends one piece and starts the next
+  piece <- cumsum(!duplicated(id[at]) | second); xy <- m[at, 1:2, drop = FALSE]
+  st_sfc(lapply(split.data.frame(xy, piece), function(k) st_linestring(unname(k))), crs = st_crs(g))
+}
+# The streets on the ground and the bridges and tunnels, each group cut among itself, and both cut where a line of the other group ends.
+cut_streets <- function(lines) {
+  grade <- is_grade_separated(lines); g <- st_geometry(lines); ends <- line_ends(g)
+  do.call(c, Filter(Negate(is.null), lapply(list(!grade, grade), function(i) if (any(i)) cut_lines(g[i], ends))))
+}
 walk_pieces <- function(lines) {
   if (is.null(lines) || nrow(lines) == 0 || nrow(lines) > max_net_lines) return(NULL)
   tryCatch({
-    grade <- is_grade_separated(lines)
-    cut_up <- function(i) if (!any(i)) NULL else suppressWarnings(st_cast(st_union(st_geometry(lines)[i]), "LINESTRING"))
-    g <- do.call(c, Filter(Negate(is.null), list(cut_up(!grade), cut_up(grade))))
+    g <- cut_streets(lines)
     g <- g[!st_is_empty(g)]; if (length(g) == 0) NULL else st_sf(len_m = as.numeric(st_length(g)), geometry = g)
   }, error = function(e) NULL)
 }
@@ -1551,9 +1577,7 @@ block_scheme <- function() {
 block_pieces <- function(lines) {
   if (is.null(lines) || nrow(lines) == 0 || nrow(lines) > max_net_lines) return(NULL)
   tryCatch({
-    grade <- is_grade_separated(lines)
-    pieces <- function(i) if (!any(i)) NULL else suppressWarnings(st_cast(st_union(st_geometry(lines)[i]), "LINESTRING"))
-    g <- do.call(c, Filter(Negate(is.null), list(pieces(!grade), pieces(grade))))
+    g <- cut_streets(lines)
     len <- as.numeric(st_length(g)); keep <- len > 3
     st_sf(len_m = len[keep], geometry = g[keep])
   }, error = function(e) NULL)
@@ -1702,8 +1726,7 @@ network_stats <- function(lines, segs, clip, area_km2, edge_m) {
     # A bridge or tunnel crosses other streets without meeting them. Streets on the ground are cut where they cross each other, and bridges and
     # tunnels are cut among themselves, but the two groups are never cut against one another, so a crossing between groups is not a junction.
     grade <- is_grade_separated(lines)
-    pieces <- function(i) if (!any(i)) NULL else suppressWarnings(st_cast(st_union(st_geometry(lines)[i]), "LINESTRING"))
-    g <- do.call(c, Filter(Negate(is.null), list(pieces(!grade), pieces(grade))))
+    g <- cut_streets(lines)
     m <- st_coordinates(g); first <- !duplicated(m[, "L1"]); last <- !duplicated(m[, "L1"], fromLast = TRUE)
     ends <- rbind(m[first, c("X", "Y"), drop = FALSE], m[last, c("X", "Y"), drop = FALSE])
     key <- paste(round(ends[, 1], 1), round(ends[, 2], 1))
@@ -1744,7 +1767,9 @@ net_tiles <- function(net) {
 center_of <- function(lon, lat, crs_m) st_transform(st_sfc(st_point(c(lon, lat)), crs = 4326), crs_m)
 
 # Everything a map type needs to know about the streets: the numbers for its subtitle, tiles, and legend.
-view_data <- function(view, lines, radius_m, center_m, shape = NULL, detail = "all", center_txt = NULL, units = "km", net = NULL, paths = NULL, fine = FALSE, lights = NULL, nature = NULL, census = NULL, places = NULL, flood = NULL, commute = NULL, transit = NULL) {
+# A summary can open with "less than 1%", so its first letter is raised here rather than in every map type.
+view_data <- function(...) { v <- view_data_for(...); if (is.character(v$subtitle)) v$subtitle <- sub("^([a-z])", "\\U\\1", v$subtitle, perl = TRUE); v }
+view_data_for <- function(view, lines, radius_m, center_m, shape = NULL, detail = "all", center_txt = NULL, units = "km", net = NULL, paths = NULL, fine = FALSE, lights = NULL, nature = NULL, census = NULL, places = NULL, flood = NULL, commute = NULL, transit = NULL) {
   old_u <- unit_env$u; unit_env$u <- as_unit(units); on.exit(unit_env$u <- old_u, add = TRUE)
   vd <- view_data_core(view, lines, radius_m, center_m, shape, center_txt, paths, fine, lights, nature, census, places, flood, commute, transit)
   vd$net_tiles <- net_tiles(net)
@@ -1753,7 +1778,7 @@ view_data <- function(view, lines, radius_m, center_m, shape = NULL, detail = "a
           else "Only highways, arterials, and major collectors are included at this size, to keep the map fast."
   vd$caption <- paste0(vd$caption, "; ", tolower(substr(note, 1, 1)), substring(sub("\\.$", "", note), 2))
   if (vd$view == "hierarchy") {
-    vd$subtitle <- paste0(round(uv(vd$stats$total_km)), " ", ulab(), " of through routes ", if (is.null(shape)) paste0("within ", radius_txt(radius_m), " ", ulab(), " of ", center_txt %||% "the center") else "inside the city limits",
+    vd$subtitle <- paste0(round(uv(vd$stats$total_km)), " ", ulab(), " of through routes ", if (is.null(shape)) paste0("within ", radius_txt(radius_m), " ", ulab(), " of ", center_txt %||% "the center") else if (!is.null(frame_of(shape))) paste(frame_words(frame_of(shape)), "around", center_txt %||% "the center") else "inside the city limits",
                           ": ", round(uv(vd$stats$through_km)), " ", ulab(), " are highways, arterials, and major collectors. ", note)
     vd$tiles[[3]] <- list(cls = "s-local", value = "Not shown", label = "Local streets", note = "left out at this size")
   } else vd$subtitle <- paste(vd$subtitle, note)
@@ -1761,9 +1786,9 @@ view_data <- function(view, lines, radius_m, center_m, shape = NULL, detail = "a
 }
 view_data_core <- function(view, lines, radius_m, center_m, shape = NULL, center_txt = NULL, paths = NULL, fine = FALSE, lights = NULL, nature = NULL, census = NULL, places = NULL, flood = NULL, commute = NULL, transit = NULL) {
   view <- get_view(view); r <- radius_txt(radius_m)
-  where <- if (is.null(shape)) paste0("within ", r, " ", ulab(), " of ", center_txt %||% "the center") else "inside the city limits"   # used in subtitles and tiles
-  edge <- if (is.null(shape)) "ring" else "boundary"
-  scope <- if (is.null(shape)) { if (is.null(center_txt)) paste0("within ", r, " ", ulab(), " of the center of") else paste0("within ", r, " ", ulab(), " of ", center_txt, " in") } else "inside the city limits of"
+  where <- if (is.null(shape)) paste0("within ", r, " ", ulab(), " of ", center_txt %||% "the center") else if (!is.null(frame_of(shape))) paste(frame_words(frame_of(shape)), "around", center_txt %||% "the center") else "inside the city limits"   # used in subtitles and tiles
+  edge <- if (is.null(shape)) "ring" else if (!is.null(frame_of(shape))) "edge" else "boundary"
+  scope <- if (is.null(shape)) { if (is.null(center_txt)) paste0("within ", r, " ", ulab(), " of the center of") else paste0("within ", r, " ", ulab(), " of ", center_txt, " in") } else if (!is.null(frame_of(shape))) paste(frame_words(frame_of(shape)), "around", if (is.null(center_txt)) "the center of" else paste(center_txt, "in")) else "inside the city limits of"
   total_km <- sum(lines$km)
   tile <- function(cls, value, label, note) list(cls = cls, value = value, label = label, note = note)
   t_total <- tile("s-total", fmt_km(total_km), "Street mapped", where)
@@ -2097,7 +2122,38 @@ nice_length <- function(target) {
 }
 # Scale bar (bottom left) and north arrow (top right), set in the empty corners of the square the circle sits in, so they never touch a street.
 # Every map is drawn with north up, so the arrow is fixed. The bar is in the unit the person chose.
-map_furniture <- function(center_m, radius_m, pal) {
+# ---- Poster shapes ----------------------------------------------------------
+# A map is a circle unless a square or a full page is chosen. Both are cut from the circle that was downloaded, so changing the shape needs no new streets. The
+# outline travels as the `shape` a city boundary would, marked with a "frame" attribute, so every figure is worked out for exactly what the poster shows.
+frame_choices <- c("Circle" = "circle", "Square" = "square", "Full page" = "page")
+turn_choices <- c("Upright" = "upright", "Sideways" = "sideways")
+sheet_size <- function(frame = "circle", turn = "upright", key = "8x10") if (identical(frame, "page") || identical(turn, "sideways")) print_plan(key, "pdf", turn = turn)$layout else fig_in
+page_edge <- 0.32      # an even border in inches, which most printers need anyway
+# The height a full page keeps for its legend and words, in inches.
+page_band <- function(view = "hierarchy", summary = TRUE) (if (identical(view, "direction")) 4 else if (view %in% c("food", "stops", "density", "census", "homes", "jobs", "flood")) 2.7 else 2.3) + 0.5 * isTRUE(summary)
+frame_shape <- function(center_m, radius_m, frame = "square", sheet = fig_in, view = "hierarchy", summary = TRUE) {
+  if (!isTRUE(frame %in% c("square", "page"))) return(NULL)
+  asp <- if (frame == "square") 1 else (sheet[1] - 2 * page_edge) / max(2, sheet[2] - page_edge - page_band(view, summary))
+  R <- radius_m * 0.99; hy <- R / sqrt(1 + asp^2); hx <- asp * hy; cc <- as.numeric(st_coordinates(center_m)[1, 1:2])
+  g <- st_sfc(st_polygon(list(cbind(cc[1] + hx * c(-1, 1, 1, -1, -1), cc[2] + hy * c(-1, -1, 1, 1, -1)))), crs = st_crs(center_m))
+  attr(g, "frame") <- list(kind = frame, w = 2 * hx, h = 2 * hy); g
+}
+frame_of <- function(shape) attr(shape, "frame", exact = TRUE)
+frame_words <- function(f) { n <- function(m) format(round(uv(m / 1000), 1), trim = TRUE); if (f$kind == "square") paste0("in a square ", n(f$w), " ", ulab(), " wide") else paste0("in an area ", n(f$w), " by ", n(f$h), " ", ulab()) }
+frame_key <- function(shape) if (is.null(shape)) "circle" else paste(round(as.numeric(st_bbox(shape))), round(as.numeric(st_area(shape))), collapse = " ")
+# Cut a drawn map's streets to the chosen shape and count its figures again. City limits keep their own outline.
+apply_frame <- function(g, frame = "circle", sheet = fig_in, view = "hierarchy", summary = TRUE) {
+  if (!is.null(g$shape)) return(g)
+  shape <- frame_shape(center_of(g$lon, g$lat, g$crs_m), g$radius_m, frame, sheet, view, summary); if (is.null(shape)) return(g)
+  lines <- suppressWarnings(st_intersection(g$lines, st_geometry(st_buffer(shape, -g$radius_m * 0.006)))) |> explode_lines()
+  if (nrow(lines) == 0) return(g)
+  lines$km <- as.numeric(st_length(st_geometry(lines))) / 1000
+  net <- network_stats(lines, segments_of(lines), shape, as.numeric(st_area(shape)) / 1e6, g$radius_m * 0.03)
+  for (k in c("lines", "shape", "net")) g[k] <- list(get(k))
+  g
+}
+map_furniture <- function(center_m, radius_m, pal, shape = NULL) {
+  f <- frame_of(shape); if (!is.null(f)) return(frame_furniture(center_m, f, pal))
   cc <- as.numeric(sf::st_coordinates(center_m)[1, 1:2]); R <- radius_m
   u_len <- nice_length(0.3 * R / 1000 / uf()); if (is.na(u_len)) return(NULL)
   len_m <- u_len * uf() * 1000; x0 <- cc[1] - 0.95 * R; y0 <- cc[2] - 0.93 * R; tick <- 0.02 * R
@@ -2109,7 +2165,19 @@ map_furniture <- function(center_m, radius_m, pal) {
        annotate("polygon", x = c(ax, ax + hw, ax, ax - hw), y = c(ay + 0.16 * R, ay, ay + 0.055 * R, ay), fill = pal$ink, color = pal$ink, linewidth = 0.2),
        annotate("text", x = ax, y = ay + 0.185 * R, label = "N", hjust = 0.5, vjust = 0, size = label_mm * 1.05, color = pal$ink, family = body_font))
 }
-make_map <- function(lines, place, lon, lat, radius_m, crs_m, label_roads = TRUE, style = "classic", view = "hierarchy", show_local = TRUE, shape = NULL, inside = NULL, detail = "all", center_txt = NULL, units = "km", paths = NULL, note = NULL, relief = FALSE, lights = NULL, nature = NULL, census = NULL, places = NULL, flood = NULL, commute = NULL, transit = NULL, title = NULL, show_summary = TRUE) {
+# In a square or a full page the scale and the north arrow sit inside the map, each on a small patch of the map's own ground so streets do not run through them.
+frame_furniture <- function(center_m, f, pal) {
+  cc <- as.numeric(st_coordinates(center_m)[1, 1:2]); k <- min(f$w, f$h); u_len <- nice_length(0.2 * k / 1000 / uf()); if (is.na(u_len)) return(NULL)
+  len <- u_len * uf() * 1000; m <- 0.035 * k; x0 <- cc[1] - f$w / 2 + 1.7 * m; y0 <- cc[2] - f$h / 2 + 1.5 * m; ax <- cc[1] + f$w / 2 - 2 * m; ay <- cc[2] + f$h / 2 - 3.3 * m; hw <- 0.62 * m
+  box <- function(a, b, c, d) annotate("rect", xmin = a, xmax = b, ymin = c, ymax = d, fill = pal$plate, alpha = 0.88)
+  list(box(x0 - 0.7 * m, x0 + len + 0.7 * m, y0 - 0.7 * m, y0 + 1.9 * m), box(ax - 1.1 * m, ax + 1.1 * m, ay - 0.5 * m, ay + 2.6 * m),
+       annotate("segment", x = x0, xend = x0 + len, y = y0, yend = y0, color = pal$ink, linewidth = 0.7),
+       annotate("segment", x = c(x0, x0 + len), xend = c(x0, x0 + len), y = y0 - 0.25 * m, yend = y0 + 0.25 * m, color = pal$ink, linewidth = 0.7),
+       annotate("text", x = x0, y = y0 + 0.5 * m, label = paste(format(u_len, big.mark = ",", scientific = FALSE), ulab()), hjust = 0, vjust = 0, size = label_mm * 1.05, color = pal$ink, family = body_font),
+       annotate("polygon", x = c(ax, ax + hw, ax, ax - hw), y = ay + m * c(1.6, 0, 0.5, 0), fill = pal$ink, color = pal$ink, linewidth = 0.2),
+       annotate("text", x = ax, y = ay + 1.75 * m, label = "N", hjust = 0.5, vjust = 0, size = label_mm * 1.05, color = pal$ink, family = body_font))
+}
+make_map <- function(lines, place, lon, lat, radius_m, crs_m, label_roads = TRUE, style = "classic", view = "hierarchy", show_local = TRUE, shape = NULL, inside = NULL, detail = "all", center_txt = NULL, units = "km", paths = NULL, note = NULL, relief = FALSE, lights = NULL, nature = NULL, census = NULL, places = NULL, flood = NULL, commute = NULL, transit = NULL, title = NULL, show_summary = TRUE, sheet = fig_in, turn = "upright") {
   old_u <- unit_env$u; unit_env$u <- as_unit(units); on.exit(unit_env$u <- old_u, add = TRUE)
   pal <- get_style(style); view <- get_view(view)
   if (view == "lights") pal <- night_palette(pal, style)
@@ -2140,7 +2208,7 @@ make_map <- function(lines, place, lon, lat, radius_m, crs_m, label_roads = TRUE
   }
   # When the map is centered on an address, a small ring marks it.
   marker <- if (!is.null(center_txt)) geom_sf(data = center_m, shape = 21, size = 3.4, stroke = 1.2, fill = pal$plate, color = pal$ink)
-  frame <- list(if (!rel) veil, marker, map_furniture(center_m, radius_m, pal), coord_sf(crs = crs_m, datum = NA, expand = FALSE), theme_void(base_family = body_font), legend_theme)
+  frame <- list(if (!rel) veil, marker, map_furniture(center_m, radius_m, pal, shape), coord_sf(crs = crs_m, datum = NA, expand = FALSE), theme_void(base_family = body_font), legend_theme)
   extra <- NULL
 
   if (view == "hierarchy") {
@@ -2448,15 +2516,37 @@ make_map <- function(lines, place, lon, lat, radius_m, crs_m, label_roads = TRUE
   }
 
   caption <- paste0("Data \u00a9 OpenStreetMap contributors (ODbL), ", format(Sys.Date(), "%Y"), " \u00b7 ", vd$caption,
-                    if (!is.null(shape)) "; city limits are the boundary mapped in OpenStreetMap" else "",
+                    if (!is.null(shape) && is.null(frame_of(shape))) "; city limits are the boundary mapped in OpenStreetMap" else "",
                     if (dimmed) paste0("; the dashed line is the city limit mapped in OpenStreetMap, and ", if (rel) "hexagons" else "streets", " outside it are dimmed")
                     else if (!is.null(veil)) "; the dashed line is the city limit mapped in OpenStreetMap" else "",
                     if (hide_local) paste0("; the ", round(uv(vd$stats$local_km)), " ", ulab(), " of local streets are not drawn") else "",
                     if (!is.null(center_txt)) paste0("; the small circle marks ", center_txt) else "",
                     if (!is.null(note)) paste0("; ", note) else "")
+  text_box_w <- grid::unit(sheet[1] - 2 * 34 / 72, "in"); side <- grid::unit(1, "npc") - grid::unit(6, "pt"); head <- title %||% place; words <- if (isTRUE(show_summary)) vd$subtitle else NULL
+  paper <- theme(plot.background = element_rect(fill = pal$bg, color = NA))
+  if (identical(frame_of(shape)$kind, "page")) {
+    # Full page: the map fills the sheet inside a narrow, even border, and the title, summary, and sources share one block of text under it.
+    size <- function(pt, x, more = "") paste0("<span style='font-size:", pt, "pt;", more, "'>", x, "</span>")
+    gap <- "<span style='font-size:5pt'>&nbsp;</span><br>"
+    block <- paste0(size(27, escape_markup(head), paste0("font-family:\"", head_font, "\";color:", pal$ink)), "<br>", gap, if (!is.null(words)) paste0(size(12, words, paste0("color:", pal$muted)), "<br>", gap), size(7.5, caption, paste0("color:", pal$faint)))
+    composite <- if (is.null(extra)) map_plot + theme(plot.margin = margin(0, 0, 0, 0)) else ((map_plot + theme(plot.margin = margin(0, 0, 0, 0))) / extra) + patchwork::plot_layout(heights = c(1, 0.34))
+    return(composite + patchwork::plot_annotation(caption = block, theme = paper + theme(plot.margin = margin(page_edge * 72, page_edge * 72, 14, page_edge * 72),
+      plot.caption = element_textbox_simple(width = text_box_w, hjust = 0.5, family = body_font, size = 12, lineheight = 1.25, margin = margin(12, 0, 0, 0)))))
+  }
+  if (identical(turn, "sideways")) {
+    # Sideways: the words stand in a column on the left, so the map can use the full height of the sheet.
+    clear <- theme(plot.background = element_rect(fill = NA, color = NA)); map_plot <- map_plot + theme(legend.text = element_text(size = 9, color = pal$muted, margin = margin(l = 2, r = 3)), legend.key.width = if (view == "density") NULL else unit(0.6, "cm"), legend.margin = margin(10, 0, 0, 0))
+    col_w <- 3.1; size <- function(pt, x, more = "") paste0("<span style='font-size:", pt, "pt;", more, "'>", x, "</span>")
+    txt <- function(x, vj, lh = 1.3) patchwork::wrap_elements(full = gridtext::textbox_grob(x, x = grid::unit(0, "npc"), y = if (vj == 1) side else grid::unit(0, "npc"), hjust = 0, vjust = vj, width = grid::unit(col_w, "in"), gp = grid::gpar(fontfamily = body_font, fontsize = 12, col = pal$muted, lineheight = lh)), clip = FALSE) + clear
+    top <- txt(paste0(size(if (nchar(head) > 34) 26 else 33, escape_markup(head), paste0("font-family:\"", head_font, "\";color:", pal$ink)), if (!is.null(words)) paste0("<br><br>", size(12.5, words))), 1)
+    low <- txt(size(8, caption, paste0("color:", pal$faint)), 0)
+    parts <- if (is.null(extra)) map_plot + top + low else map_plot + top + low + patchwork::wrap_elements(full = extra & clear) + clear
+    cells <- if (is.null(extra)) c(patchwork::area(1, 2, 10, 2), patchwork::area(1, 1, 7, 1), patchwork::area(8, 1, 10, 1)) else c(patchwork::area(1, 2, 7, 2), patchwork::area(1, 1, 7, 1), patchwork::area(8, 1, 10, 1), patchwork::area(8, 2, 10, 2))
+    return(parts + patchwork::plot_layout(design = cells, widths = c(col_w + 0.25, sheet[1] - col_w - 0.25 - 68 / 72)) + patchwork::plot_annotation(theme = paper + theme(plot.margin = margin(28, 34, 24, 34))))
+  }
   composite <- if (is.null(extra)) map_plot else (map_plot / extra) + patchwork::plot_layout(heights = c(1, 0.4))
   composite + patchwork::plot_annotation(
-    title = escape_markup(title %||% place), subtitle = if (isTRUE(show_summary)) vd$subtitle else NULL, caption = caption,
+    title = escape_markup(head), subtitle = words, caption = caption,
     theme = theme(
       plot.title = element_textbox_simple(width = text_box_w, hjust = 0.5, family = head_font, size = 38, color = pal$ink, margin = margin(0, 0, 22, 0)),
       plot.subtitle = element_textbox_simple(width = text_box_w, hjust = 0.5, family = body_font, size = 13, color = pal$muted, lineheight = 1.3, margin = margin(0, 0, 28, 0)),
@@ -2529,8 +2619,8 @@ prune_exports <- function(keep = 12) {
 # Print sizes. The map is always laid out 8 inches wide, so type and line weights grow with the picture instead of shrinking relative to it; only the
 # height changes to match the paper (8 x 10 and 16 x 20 are 0.80, 11 x 14 is 0.79, 18 x 24 is 0.75). Pictures get the pixels for that size at 300 dpi, or fewer dpi
 # for the largest sheets so a file stays under about 45 million pixels. PDF and SVG keep the same layout and are sharp at any size.
-print_sizes <- list("8x10" = c(8, 10), "11x14" = c(11, 14), "16x20" = c(16, 20), "18x24" = c(18, 24), "24x30" = c(24, 30))
-print_size_labels <- c("8 \u00d7 10 inches (default)" = "8x10", "11 \u00d7 14 inches" = "11x14", "16 \u00d7 20 inches" = "16x20", "18 \u00d7 24 inches" = "18x24", "24 \u00d7 30 inches" = "24x30")
+print_sizes <- list("8x10" = c(8, 10), "11x14" = c(11, 14), "16x20" = c(16, 20), "18x24" = c(18, 24), "24x30" = c(24, 30), "A4" = c(8.27, 11.69), "A3" = c(11.69, 16.54))
+print_size_labels <- c("8 \u00d7 10 inches (default)" = "8x10", "11 \u00d7 14 inches" = "11x14", "16 \u00d7 20 inches" = "16x20", "18 \u00d7 24 inches" = "18x24", "24 \u00d7 30 inches" = "24x30", "A4 (8.27 \u00d7 11.69 inches)" = "A4", "A3 (11.69 \u00d7 16.54 inches)" = "A3")
 max_export_px <- 45e6
 # The dpi a sheet of this size (inches) can have: what was asked for, held to the pixel cap.
 export_dpi <- function(size_in, res = "300") {
@@ -2538,9 +2628,10 @@ export_dpi <- function(size_in, res = "300") {
   res <- res_pick(res); want <- if (res == "max") cap else as.numeric(res)
   list(dpi = min(want, cap), want = want, cap = cap, capped = want > cap)
 }
-print_plan <- function(key = "8x10", format = "png", res = "300") {
+print_plan <- function(key = "8x10", format = "png", res = "300", turn = "upright") {
   wh <- print_sizes[[if (isTRUE(key %in% names(print_sizes))) key else "8x10"]]
   layout <- c(8, 8 * wh[2] / wh[1])
+  if (identical(turn, "sideways")) { wh <- rev(wh); layout <- rev(layout) }      # the short side stays 8 inches, so type is the same size either way
   if (format %in% vector_formats) return(list(layout = layout, size_in = wh, dpi = NA_real_, px = NULL))
   e <- export_dpi(wh, res)
   list(layout = layout, size_in = wh, dpi = e$dpi, px = round(wh * e$dpi), want = e$want, capped = e$capped)
@@ -2549,7 +2640,7 @@ figure_bg <- function(p, default) {
   f <- tryCatch(p$patches$annotation$theme$plot.background$fill, error = function(e) NULL)
   if (is.character(f) && length(f) == 1 && !is.na(f)) f else default
 }
-draw_figure <- function(p, file, format = "png", style = "classic", preview = FALSE, size = fig_in, print_key = NULL, res = "300") {
+draw_figure <- function(p, file, format = "png", style = "classic", preview = FALSE, size = fig_in, print_key = NULL, res = "300", turn = "upright") {
   if (!is.character(format) || length(format) != 1 || !format %in% export_formats)
     stop("Unsupported file format.")
   pal <- get_style(style)
@@ -2557,7 +2648,7 @@ draw_figure <- function(p, file, format = "png", style = "classic", preview = FA
   dpi <- if (preview) preview_dpi else print_dpi
   w <- size[1]; h <- size[2]
   if (!is.null(print_key) && !preview) {                       # a print size: same 8-inch layout, more pixels per inch
-    pl <- print_plan(print_key, format, res); w <- pl$layout[1]; h <- pl$layout[2]
+    pl <- print_plan(print_key, format, res, turn); w <- pl$layout[1]; h <- pl$layout[2]
     if (!is.na(pl$dpi)) dpi <- pl$dpi * pl$size_in[1] / pl$layout[1]
   } else if (!preview) dpi <- export_dpi(c(w, h), res)$dpi       # no print size: the figure's own size, at the resolution asked for
   showtext_opts(dpi = if (format %in% vector_formats) vector_dpi else dpi)
@@ -2689,7 +2780,7 @@ html.is-expanded body, html.is-expanded .tab-content, html.is-expanded .tab-pane
 .is-expanded .brand { width: auto; }
 .is-expanded .expand-btn, .is-expanded .expand-btn:hover, .is-expanded .expand-btn:focus, .is-expanded .expand-btn:active { background: var(--paper); color: var(--bs-body-color); border-color: var(--bs-secondary-color); }
 .is-expanded .bslib-sidebar-layout > .main { padding: .5rem !important; }
-.is-expanded .stage { padding-top: 0; }
+.is-expanded .stage { padding-top: 0; } .is-expanded .map-mode, .is-expanded .map-zoom { left: 52px; }
 .is-expanded .history-page .bslib-sidebar-layout { height: 100vh !important; max-height: none; }
 .is-expanded .history-map:not(:fullscreen) { min-height: calc(100vh - 1rem); }
 .is-expanded .stat-row { padding-top: 2.4rem; }
@@ -2931,12 +3022,9 @@ body:has(#inspect:checked) #map img { cursor: crosshair; }
 .map-card { border: 0; background: transparent; box-shadow: none; flex: 1 1 auto; min-height: 0; }
 .map-card .card-body { padding: 0; display: flex; align-items: center; justify-content: center; min-height: 0; }
 #map { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; min-height: 0; }
-#map img { cursor: zoom-in; display: block; max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain; min-height: 0;
+#map img { display: block; max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain; min-height: 0;
            border-radius: .35rem; box-shadow: 0 1px 2px rgba(0,0,0,.14), 0 10px 30px -8px rgba(40,34,20,.35); }
 .card[data-full-screen=true] .card-body { background: var(--stage); }
-.card[data-full-screen=true].zoom-full .card-body { overflow: auto; display: block; }
-.card[data-full-screen=true].zoom-full #map { display: block; width: max-content; height: auto; margin: 0 auto; }
-.card[data-full-screen=true].zoom-full #map img { max-width: none; max-height: none; width: 1400px; cursor: zoom-out; }
 #map.shiny-output-error-validation, #map .shiny-output-error-validation { color: var(--bs-secondary-color); font-size: 1.05rem; text-align: center; padding: 2rem; max-width: 34rem; }
 /* The empty page shows the watermark and, below it, one line, centered together in the stage on both map pages. */
 #map:empty, .history-map .shiny-image-output:empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1.6rem; color: var(--bs-secondary-color); text-align: center; }
@@ -2944,6 +3032,7 @@ body:has(#inspect:checked) #map img { cursor: crosshair; }
 #map:empty::after, .history-map .shiny-image-output:empty::after { max-width: 32rem; font-size: 1.05rem; }
 html[data-bs-theme='dark'] #map:empty::before, html[data-bs-theme='dark'] .history-map .shiny-image-output:empty::before { background-image: url(\"data:image/svg+xml,__WMD__\"); }
 #map:empty::after { content: 'Choose a location on the left, then draw its map.'; }
+#map:empty::after { content: 'Name a town, city, or street address to see its map.'; }
 .history-map .shiny-image-output:empty::after { content: 'Choose a location on the left, then draw its map.'; }
 .history-map .shiny-image-output:empty { flex: 1 1 auto; width: 100%; }
 .history-page .bslib-sidebar-layout { height: calc(100vh - var(--nav-h)) !important; max-height: calc(100vh - var(--nav-h)); }
@@ -2961,8 +3050,6 @@ html[data-bs-theme='dark'] #map:empty::before, html[data-bs-theme='dark'] .histo
 .radius-head .shiny-options-group { display: flex; gap: 1rem; }
 .radius-head .form-check-label, .radius-head .radio label { font-size: .88rem; }
 .view-picker .shiny-options-group > div:last-child:nth-child(odd) { grid-column: 1 / -1; }
-.view-picker.grouped .shiny-options-group { display: block; }
-.view-picker .vgroup + .vgroup { margin-top: .8rem; }
 .view-picker .vgroup-h { font-size: .72rem; font-weight: 600; letter-spacing: .05em; text-transform: uppercase; color: var(--bs-secondary-color); margin: 0 0 .35rem .1rem; }
 .view-picker .vgroup-grid { display: grid; grid-template-columns: 1fr 1fr; gap: .5rem; }
 .view-picker .us-tag { display: inline-block; margin-left: .35rem; padding: 0 .35rem; font-size: .66rem; font-weight: 600; line-height: 1.35; vertical-align: .08rem;
@@ -2991,7 +3078,87 @@ html[data-bs-theme='dark'] #map:empty::before, html[data-bs-theme='dark'] .histo
 .sidebar .ctl-head { margin-bottom: .75rem; }
 .sidebar .shiny-input-container > label.control-label { margin-bottom: .35rem; }
 .sidebar .bslib-input-switch, .sidebar .form-switch { margin-bottom: .45rem; }
-
+/* Current maps: the place at the top, three tabs, and the buttons always in view at the bottom of the panel. */
+#sb { --_padding: 0; } #sb > .sidebar-content { display: flex; flex-direction: column; gap: 0; height: 100%; padding: 0; overflow: hidden; }
+.side-place { padding: 2.4rem 1.25rem .3rem; flex: none; } .side-label { font-size: .85rem; font-weight: 600; margin: 0 0 .4rem; }
+.side-tabs { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.side-tabs > .tabbable { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }      /* Shiny wraps the tabs in this box, so the height limit has to pass through it */
+.side-tabs .nav-underline { flex: none; display: grid !important; width: 100%; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0; padding: 0 1.25rem; border-bottom: 1px solid var(--line); }
+.side-tabs .nav-underline .nav-link { width: 100%; min-height: 44px; justify-content: center; text-align: center; color: var(--bs-body-color); font-weight: 500; }
+.side-tabs .nav-underline .nav-link.active { font-weight: 600; border-bottom-color: var(--bs-primary); color: var(--bs-body-color); }
+.side-tabs .nav-link:focus-visible { outline: 2px solid var(--bs-primary); outline-offset: -2px; }
+.side-tabs > .tab-content, .side-tabs .tab-content { flex: 1 1 auto; min-height: 0; overflow-y: auto; position: relative; padding: .9rem 1.25rem 1.2rem; }      /* relative keeps hidden labels inside the scrolling area */
+.side-tabs .tab-pane .side-label:not(:first-child) { margin-top: 1.2rem; }
+.side-tabs #reset { width: auto; margin-top: .3rem; }
+@media (min-width: 576px) and (max-height: 720px) { #sb > .sidebar-content { overflow-y: auto; } .side-tabs, .side-tabs > .tabbable, .side-tabs .tab-content { flex: none; } .side-tabs .tab-content { overflow: visible; } #sb .side-foot { position: sticky; bottom: 0; margin-top: auto; } }      /* a short window scrolls the whole panel */
+.side-foot { flex: none; position: relative; z-index: 20; padding: .7rem 1.25rem .8rem; border-top: 1px solid var(--line); background: var(--paper); }
+.side-foot .need-draw { margin: 0 0 .6rem; } .side-foot .draw-row > * { flex: 1 1 0; } .side-foot .draw-row .btn { min-height: 46px; display: inline-flex; align-items: center; justify-content: center; gap: .45rem; padding-top: 0; padding-bottom: 0; font-size: 1rem; }
+/* Sixteen map types as pictures, four to a row; the one chosen is described below them. */
+.view-picker.grouped .shiny-options-group { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .5rem .4rem; }
+.view-picker.grouped .vgroup, .view-picker.grouped .vgroup-grid { display: contents; }
+.view-picker.grouped .vgroup-h { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.view-picker.grouped .shiny-options-group label { display: block; padding: 3px 3px 5px !important; border: 0; background: transparent; border-radius: .6rem; }
+.view-picker.grouped .shiny-options-group label > span { display: block; padding: 0; }
+.view-picker.grouped .vi { display: block; width: 100%; height: auto; border-radius: .45rem; }
+.view-picker.grouped .vt { margin-top: .25rem; font-size: .76rem; font-weight: 400; line-height: 1.2; min-height: 1.85em; }
+.view-picker.grouped .vb { display: none; }
+.view-picker.grouped .us-tag { display: block; width: max-content; margin: .15rem 0 0; }
+.view-picker.grouped .shiny-options-group label:hover { background: rgba(var(--bs-primary-rgb), .07); }
+.view-picker.grouped .shiny-options-group label:has(input:checked) { background: rgba(var(--bs-primary-rgb), .12); box-shadow: 0 0 0 2px var(--bs-primary); }
+.view-picker.grouped .shiny-options-group label:has(input:checked) .vt { font-weight: 600; }
+.view-blurb { margin: .8rem 0 .9rem; padding: .6rem .75rem; border-radius: .5rem; background: var(--stage); font-size: .86rem; line-height: 1.4; }
+/* The map can be zoomed and moved. Map brings the drawing and its legend up close, and Poster shows the whole sheet. */
+.map-card .card-body { position: relative; overflow: hidden; touch-action: none; }
+.map-card:has(#map:empty) .map-tools { display: none; }
+#map { transform-origin: 0 0; will-change: transform; } #map.gliding { transition: transform .22s ease-out; }
+#map img { cursor: grab; } #map.dragging img { cursor: grabbing; } #map:focus-visible { outline: 3px solid var(--bs-primary); outline-offset: -3px; }
+.map-tools { position: absolute; z-index: 5; display: flex; background: var(--paper); border: 1px solid var(--line); border-radius: .75rem; box-shadow: 0 2px 10px rgba(28,31,36,.18); }
+.map-mode { left: 14px; top: 0; padding: 3px; } .map-zoom { left: 14px; top: 56px; flex-direction: column; overflow: hidden; }
+.map-tools button { min-width: 44px; min-height: 44px; border: 0; background: transparent; color: var(--bs-body-color); font-size: .95rem; font-weight: 500; }
+.map-mode button { min-height: 40px; padding: 0 1rem; border-radius: .55rem; } .map-mode button[aria-pressed=true] { background: var(--bs-primary); color: var(--on-primary); }
+.map-zoom button { font-size: 1.25rem; } .map-zoom button + button { border-top: 1px solid var(--line); } .map-zoom button:last-child { font-size: .82rem; }
+.map-tools button:hover:not([aria-pressed=true]) { background: rgba(var(--bs-primary-rgb), .1); } .map-tools button:focus-visible { outline: 2px solid var(--sm-accent, #d9822b); outline-offset: -3px; }
+@media (prefers-reduced-motion: reduce) { #map.gliding { transition: none; } }
+/* Next to other cities */
+.scales { background: var(--surface); border: 1px solid var(--line); border-radius: .8rem; padding: .7rem 1rem .8rem; display: grid; gap: .85rem; }
+.scale-head { display: flex; justify-content: space-between; gap: .5rem; font-size: .82rem; } .scale-svg { display: block; width: 100%; margin: .15rem 0; overflow: visible; }
+.scale-line { stroke: var(--field-line); stroke-width: 2; stroke-linecap: round; } .scale-dot { fill: var(--field-line); stroke: var(--surface); stroke-width: 1.4; } .scale-here { fill: var(--sm-accent, #c2541b); stroke: var(--surface); stroke-width: 1.2; }
+.scale-ends { display: flex; justify-content: space-between; font-size: .72rem; color: var(--bs-secondary-color); } .scale-list { margin-top: .15rem; }
+@media (max-width: 1100px) { .stat-row > .scales { grid-column: 1 / -1; grid-template-columns: repeat(2, minmax(0, 1fr)); } .scales > p { grid-column: 1 / -1; } }
+@media (max-width: 560px) { .stat-row > .scales { grid-template-columns: minmax(0, 1fr); } }
+/* Home: a search box, then real maps to press. */
+.home-inner { max-width: 1160px; } .home-find { display: flex; gap: .6rem; max-width: 40rem; margin-top: 1.4rem; } .home-find .form-control { flex: 1; min-width: 0; height: 54px; font-size: 1.1rem; background: var(--field); border: 1.5px solid var(--field-line); }
+.home-find .btn { height: 54px; padding: 0 1.6rem; font-size: 1.05rem; font-weight: 600; white-space: nowrap; }
+.home-try { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-top: .8rem; } .chip { min-height: 44px; padding: 0 1rem; border: 1px solid var(--field-line); border-radius: 2rem; background: var(--paper); color: var(--bs-body-color); }
+.chip:hover { border-color: var(--bs-primary); } .chip:focus-visible, .sample:focus-visible { outline: 3px solid var(--bs-primary); outline-offset: 3px; }
+.home-block { margin-top: 2.8rem; } .home-head { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .8rem; margin-bottom: 1rem; } .home-head h2 { font-family: var(--head); font-size: 1.7rem; margin: 0; }
+.home-head .home-icon-img { width: 38px; height: 38px; } .home-head .action-button { margin-left: auto; min-height: 44px; display: inline-flex; align-items: center; font-weight: 500; }
+.samples { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1.1rem; } .samples-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.sample { padding: 0; border: 0; background: none; color: var(--bs-body-color); text-align: left; display: flex; flex-direction: column; gap: .55rem; }
+.sample img { width: 100%; height: auto; border-radius: .5rem; box-shadow: 0 1px 2px rgba(0,0,0,.14), 0 10px 26px -10px rgba(40,34,20,.4); } .sample:hover img { box-shadow: 0 0 0 3px var(--bs-primary); }
+.sample-name { display: block; font-weight: 600; } .sample-text { display: block; font-size: .88rem; color: var(--bs-secondary-color); } .sample-wide { flex-direction: row; align-items: center; gap: 1rem; } .sample-wide img { width: 42%; }
+.home-help { margin-top: 2.4rem; } .home-credits summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; } body.cb-gray .sample img { filter: grayscale(1); }
+@media (max-width: 820px) { .samples { grid-template-columns: repeat(2, minmax(0, 1fr)); } .samples-3 { grid-template-columns: minmax(0, 1fr); } .sample-wide img { width: 32%; } }
+/* Phones: the place, then the map, then the tabs, with the buttons fixed at the bottom of the screen. */
+@media (max-width: 767.98px) {
+  .bslib-sidebar-layout:has(> #sb) { display: flex !important; flex-direction: column; height: auto !important; } #sb, #sb > .sidebar-content { display: contents !important; }
+  .side-place { order: 1; padding: .8rem 1rem .2rem; background: var(--paper); } .bslib-sidebar-layout:has(> #sb) > .main { display: contents !important; } .side-tabs { order: 3; flex: none; background: var(--paper); }
+  .side-foot { order: 5; position: sticky; bottom: 0; z-index: 20; padding: .6rem 1rem; } .side-tabs .nav-underline, .side-tabs .tab-content { padding-left: 1rem; padding-right: 1rem; } .side-tabs .tab-content { overflow: visible; }
+  .bslib-sidebar-layout:has(> #sb) > .collapse-toggle { display: none; } .bslib-sidebar-layout:has(> #sb) .stage { display: contents; } .stage .map-card { order: 2; flex: none; height: 108vw; max-height: 74vh; background: var(--stage); } .stage .stats-slot { order: 4; flex: none; max-height: none; padding: 1rem; background: var(--stage); }
+  .map-mode { top: 10px; } .map-zoom, .is-expanded .map-zoom { left: auto; right: 14px; top: auto; bottom: 10px; }
+}
+.side-foot .draw-row > .foot-save { flex: 0 1 auto; } .side-foot .draw-row > * { min-width: 0; } .side-foot .draw-row:has(> .foot-save:not([style*=\"none\"])) :is(#draw, #download) :is(i, svg, .action-icon) { display: none; } .side-foot #draw .action-label { padding-left: 0; } .side-foot .foot-dl .btn, .side-foot .foot-save .btn { width: 100%; } .side-foot .draw-row .foot-save .btn { gap: .35rem; } .side-foot .draw-row .btn { padding-left: .7rem; padding-right: .7rem; white-space: nowrap; }
+/* A download under way, over the map */
+.fetch-slot:empty { display: none; } .fetch-slot { position: absolute; inset: 0; z-index: 6; display: grid; place-items: center; padding: 1rem; pointer-events: none; }
+.fetch-card { pointer-events: auto; width: min(25rem, 100%); background: var(--paper); border: 1px solid var(--line); border-radius: 1rem; padding: 1.2rem 1.4rem; box-shadow: 0 12px 34px -12px rgba(20,18,10,.45); } .fetch-card strong { font-size: 1.05rem; } .fetch-card p { margin: 0 0 .9rem; }
+.fetch-row { display: flex; align-items: center; gap: .9rem; } .fetch-row .btn { min-height: 44px; } .fetch-bar { height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; margin: .8rem 0; } .fetch-bar span { display: block; width: 35%; height: 100%; border-radius: 3px; background: var(--bs-primary); animation: fetchmove 1.6s ease-in-out infinite alternate; }
+@keyframes fetchmove { from { transform: translateX(-20%); } to { transform: translateX(205%); } } @media (prefers-reduced-motion: reduce) { .fetch-bar span { animation: none; width: 100%; opacity: .55; } }
+/* My maps */
+.my-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 1rem 2rem; margin-bottom: 1.6rem; } .my-top h1 { margin: 0; } .my-top p { margin: .3rem 0 0; }
+.my-tools { display: flex; flex-wrap: wrap; gap: .6rem; align-items: center; } .my-tools > .form-control { width: 14rem; min-height: 44px; } .my-tools .shiny-input-container { width: auto; margin: 0; } .my-tools .shiny-input-container .form-control, .my-tools .progress { display: none; } .my-tools .btn { min-height: 44px; display: inline-flex; align-items: center; border-radius: .5rem !important; }
+.my-tools .btn-file:focus-within { outline: 3px solid var(--bs-primary); outline-offset: 2px; }
+.my-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(13.5rem, 1fr)); gap: 1.8rem 1.3rem; } .my-card[hidden] { display: none; } .my-card .sample { width: 100%; aspect-ratio: 4 / 5; justify-content: center; align-items: center; background: var(--stage); border-radius: .5rem; padding: .5rem; overflow: hidden; }
+.my-card .sample img { width: auto; height: auto; max-width: 100%; max-height: 100%; border-radius: .2rem; } .my-card h2 { font-size: 1rem; font-weight: 600; margin: .6rem 0 .1rem; overflow-wrap: anywhere; } .my-card .fine { margin: 0 0 .5rem; } .my-acts { display: flex; gap: .5rem; } .my-acts .btn { min-height: 36px; } .my-empty { padding: 2rem; border: 1px dashed var(--field-line); border-radius: .8rem; }
 "
 
 # The same drawing recolored for the dark page: every color in it is swapped through one table, so the shapes stay identical.
@@ -3062,9 +3229,8 @@ document.addEventListener('fullscreenchange', function () {
   if (!document.fullscreenElement && streetMapsUsedFullscreen) { streetMapsUsedFullscreen = false; streetMapsSetExpanded(false); }
 });
 $(document).on('keydown', function (e) {
-  if (e.key === 'Escape' && document.documentElement.classList.contains('is-expanded') && !document.fullscreenElement && !$('.zoom-full, [data-full-screen=\"true\"].bslib-full-screen').length) { streetMapsSetExpanded(false); }
+  if (e.key === 'Escape' && document.documentElement.classList.contains('is-expanded') && !document.fullscreenElement && !$('[data-full-screen=\"true\"]').length) { streetMapsSetExpanded(false); }
 });
-$(document).on('keyup', '#query', function (e) { if (e.which === 13) $('#find').click(); });
 function streetMapsCopyLink() {
   var f = document.getElementById('share_url'), b = document.getElementById('share_copy'); if (!f) return;
   var done = function () { if (b) { b.textContent = 'Copied'; setTimeout(function () { b.textContent = 'Copy'; }, 1800); } };
@@ -3148,18 +3314,80 @@ Shiny.addCustomMessageHandler('viewAvail', function (m) {
 Shiny.addCustomMessageHandler('hl', function (m) { hlLines = (m.lines || []).map(function (l) { return Array.isArray(l) ? l : [l]; }); hlDraw(); });
 $(window).on('resize', hlDraw);
 $(document).on('shiny:value', function (e) { if (e.name === 'map') setTimeout(function () { hlLines = []; $('#map .hl-svg').remove(); }, 0); });
-$(document).on('click', '#map img', function () { setTimeout(hlDraw, 350); });
-// Click the map to open it at full resolution (scroll to pan); click again to fit the window; Esc closes.
-$(document).on('click', '#map img', function (e) {
-  if ($('#inspect').is(':checked')) {
-    var r = this.getBoundingClientRect();
-    Shiny.setInputValue('map_click', {fx: (e.clientX - r.left) / r.width, fy: (e.clientY - r.top) / r.height, t: Date.now()}, {priority: 'event'});
-    e.stopImmediatePropagation(); return;
-  }
-  var card = $(this).closest('.card');
-  if (card.attr('data-full-screen') === 'true') { card.toggleClass('zoom-full'); }
-  else { card.addClass('zoom-full'); card.find('.bslib-full-screen-enter').trigger('click'); }
+// The map on screen can be zoomed and moved. One transform on #map carries the picture and the highlighted street together. Map frames the drawing and its legend
+// (the server says where the drawing sits on the sheet), Poster frames the whole sheet, and a new drawing keeps the framing the person chose.
+var omView = { z: 1, x: 0, y: 0, mode: 'map', frame: null, free: false, moved: false };
+function omParts() { var m = document.getElementById('map'), i = m && m.querySelector('img'), b = m && m.parentNode; return i && i.offsetWidth ? { m: m, i: i, w: b.clientWidth, h: b.clientHeight } : null; }
+function omApply(glide) { var p = omParts(); if (!p) return; p.m.classList.toggle('gliding', !!glide); p.m.style.transform = 'translate(' + omView.x + 'px,' + omView.y + 'px) scale(' + omView.z + ')'; }
+function omRect() {
+  var p = omParts(); if (!p) return null; var l = p.i.offsetLeft, t = p.i.offsetTop, w = p.i.offsetWidth, h = p.i.offsetHeight, f = omView.frame;
+  if (omView.mode === 'poster' || !f) return { x: l, y: t, w: w, h: h, pad: 6, top: 54 };
+  return { x: l + f.x0 * w, y: t + f.y0 * h, w: (f.x1 - f.x0) * w, h: ((f.y1 < .75 ? .93 : Math.min(1, f.y1 + (w > h ? .15 : .08))) - f.y0) * h, pad: 10 };
+}
+function omFit(glide) {
+  var p = omParts(), r = omRect(); if (!p || !r) return; var a = r.top || r.pad, z = Math.min((p.w - 2 * r.pad) / r.w, (p.h - a - r.pad) / r.h);      // the poster starts below the Map and Poster buttons, so they never cover its title
+  omView.z = z; omView.x = (p.w - r.w * z) / 2 - r.x * z; omView.y = a + (p.h - a - r.pad - r.h * z) / 2 - r.y * z; omView.free = false; omApply(glide);
+}
+function omKeep() {        // some of the picture always stays in view
+  var p = omParts(); if (!p) return; var k = 80, l = p.i.offsetLeft * omView.z, t = p.i.offsetTop * omView.z, w = p.i.offsetWidth * omView.z, h = p.i.offsetHeight * omView.z;
+  omView.x = Math.min(p.w - k - l, Math.max(k - l - w, omView.x)); omView.y = Math.min(p.h - k - t, Math.max(k - t - h, omView.y));
+}
+function omZoom(f, cx, cy, glide) {
+  var p = omParts(); if (!p) return; if (cx === undefined) { cx = p.w / 2; cy = p.h / 2; }
+  var z = Math.min(8, Math.max(.5, omView.z * f)); f = z / omView.z; omView.x = cx - (cx - omView.x) * f; omView.y = cy - (cy - omView.y) * f; omView.z = z; omView.free = true; omKeep(); omApply(glide);
+}
+function omMode(m) {
+  omView.mode = m; document.querySelectorAll('.map-mode button').forEach(function (b) { b.setAttribute('aria-pressed', b.dataset.mode === m ? 'true' : 'false'); }); omFit(true);
+}
+Shiny.addCustomMessageHandler('mapFrame', function (f) { omView.frame = f && f.x1 ? f : null; });
+$(document).on('click', '.map-mode button', function () { omMode(this.dataset.mode); });
+$(document).on('click', '.map-zoom button', function () { var k = this.dataset.zoom; if (k === 'fit') omFit(true); else omZoom(k === 'in' ? 1.4 : 1 / 1.4, undefined, undefined, true); });
+document.addEventListener('load', function (e) {        // a picture has arrived: frame it, unless the person has moved the map
+  if (!e.target.closest || !e.target.closest('#map')) return; var m = document.getElementById('map');
+  m.setAttribute('tabindex', '0'); m.setAttribute('role', 'group'); m.setAttribute('aria-label', 'Map. Use the arrow keys to move it, plus and minus to zoom, and 0 to fit.');
+  if (omView.free) omApply(false); else omFit(false);
+}, true);
+$(function () {
+  var m = document.getElementById('map'); if (!m) return; var box = m.parentNode, pts = {}, last = null, gap = 0;
+  if (window.ResizeObserver) { new ResizeObserver(function () { if (!omView.free) omFit(false); else { omKeep(); omApply(false); } }).observe(box); }
+  var at = function (e) { var r = box.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+  var mid = function () { var k = Object.values(pts); return k.length < 2 ? { x: k[0].x, y: k[0].y, d: 0 } : { x: (k[0].x + k[1].x) / 2, y: (k[0].y + k[1].y) / 2, d: Math.hypot(k[0].x - k[1].x, k[0].y - k[1].y) }; };
+  box.addEventListener('wheel', function (e) { if (!omParts()) return; e.preventDefault(); var c = at(e), d = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY; omZoom(Math.exp(-Math.max(-120, Math.min(120, d)) * (e.ctrlKey ? .01 : .0022)), c.x, c.y); }, { passive: false });
+  box.addEventListener('pointerdown', function (e) { if (e.button || !omParts() || e.target.closest('.map-tools')) return; if (!Object.keys(pts).length) { omView.moved = false; gap = 0; } pts[e.pointerId] = at(e); last = mid(); });
+  window.addEventListener('pointermove', function (e) {
+    if (!pts[e.pointerId]) return; pts[e.pointerId] = at(e); var n = mid(), dx = n.x - last.x, dy = n.y - last.y; gap += Math.abs(dx) + Math.abs(dy);
+    if (gap < 5 && !omView.moved && !n.d) { last = n; omView.x += dx; omView.y += dy; return; }
+    omView.moved = true; omView.free = true; m.classList.add('dragging'); omView.x += dx; omView.y += dy; if (n.d && last.d) { omZoom(n.d / last.d, n.x, n.y); } omKeep(); omApply(false); last = n;
+  });
+  var up = function (e) { if (!pts[e.pointerId]) return; delete pts[e.pointerId]; if (Object.keys(pts).length) last = mid(); else m.classList.remove('dragging'); };
+  window.addEventListener('pointerup', up); window.addEventListener('pointercancel', up); m.addEventListener('dragstart', function (e) { e.preventDefault(); });
+  m.addEventListener('keydown', function (e) {
+    var s = 60, k = { ArrowLeft: [s, 0], ArrowRight: [-s, 0], ArrowUp: [0, s], ArrowDown: [0, -s] }[e.key];
+    if (k) { e.preventDefault(); omView.x += k[0]; omView.y += k[1]; omView.free = true; omKeep(); omApply(true); }
+    else if (e.key === '+' || e.key === '=') omZoom(1.4, undefined, undefined, true); else if (e.key === '-') omZoom(1 / 1.4, undefined, undefined, true); else if (e.key === '0') omFit(true);
+  });
 });
+// A click, as opposed to a drag, on the map shows the street under it when Click a street to inspect it is on.
+$(document).on('click', '#map img', function (e) {
+  if (omView.moved || !$('#inspect').is(':checked')) return;
+  var r = this.getBoundingClientRect();
+  Shiny.setInputValue('map_click', {fx: (e.clientX - r.left) / r.width, fy: (e.clientY - r.top) / r.height, t: Date.now()}, {priority: 'event'});
+});
+// A place has been found: draw it, after a moment for the new radius to settle on the slider. A newer place replaces one still waiting. A new place is framed afresh.
+var omDrawSoon = null;
+Shiny.addCustomMessageHandler('placeReady', function (m) { clearTimeout(omDrawSoon); omDrawSoon = setTimeout(function () { omView.free = false; $('#draw').prop('disabled', false).trigger('click'); }, 700); });
+$(document).on('click', '#draw', function () { clearTimeout(omDrawSoon); });
+Shiny.addCustomMessageHandler('pressDownload', function (m) { setTimeout(function () { var a = document.getElementById(m.id); if (a) a.click(); }, 250); });
+$(document).on('input', '#my_find', function () {
+  var q = this.value.trim().toLowerCase(), shown = 0; document.querySelectorAll('.my-card').forEach(function (c) { c.hidden = q !== '' && c.dataset.name.indexOf(q) < 0; if (!c.hidden) shown++; });
+  document.getElementById('my_none').hidden = shown > 0 || !document.querySelector('.my-card');
+});
+// The box on Home hands its text to the one on Current maps and presses Find there, so both take the same places, addresses, and links.
+function omHomeGo() {
+  var q = $('#home_q').val().trim(); if (!q) { $('#home_q').trigger('focus'); return; }
+  document.querySelector('.navbar a[data-value=current]').click(); $('#query').val(q).trigger('change'); Shiny.setInputValue('query', q); setTimeout(function () { $('#find').trigger('click'); }, 60);
+}
+$(document).on('click', '#home_go', omHomeGo); $(document).on('keyup', '#home_q', function (e) { if (e.which === 13) omHomeGo(); });
 "
 
 # The mark is a small street map of the Konigsberg islands: the river Pregel, two islands, and the seven bridges Euler turned into graph theory.
@@ -3199,9 +3427,9 @@ view_choice_names <- lapply(names(views), function(k)
 view_groups <- list("Streets" = c("hierarchy", "speed", "direction", "blocks", "density", "lights"),
                     "Getting around" = c("active", "transit", "stops", "parking"),
                     "Places and people" = c("nature", "food", "census", "homes"),
-                    "Hazards and jobs" = c("flood", "jobs"))
+                    "Hazards and jobs" = c("flood", "jobs"))      # read out by screen readers; on screen the four rows of icons run on without headings
 us_only_views <- c("census", "homes", "flood", "jobs")
-view_label <- function(k) tagList(span(class = "vt", views[[k]], if (k %in% us_only_views) span(class = "us-tag", "U.S. only")), span(class = "vb", view_blurbs[[k]]))
+view_label <- function(k) tagList(tags$img(class = "vi", src = paste0("icons/types/", k, ".svg"), alt = "", width = 64, height = 44), span(class = "vt", views[[k]], if (k %in% us_only_views) span(class = "us-tag", "U.S. only")), span(class = "vb", view_blurbs[[k]]))
 # The same markup Shiny's radioButtons writes (so its input binding and updateRadioButtons work unchanged), with a labeled group around each heading.
 grouped_view_picker <- function(id, label, selected = "hierarchy") {
   div(id = id, class = "form-group shiny-input-radiogroup shiny-input-container", role = "radiogroup", `aria-labelledby` = paste0(id, "-label"), style = "width: 100%;",
@@ -3237,9 +3465,64 @@ download_selects <- function(fmt_id, res_id, extra = NULL, cvd_id = NULL)
       if (!is.null(cvd_id)) div(class = "span-2", selectInput(cvd_id, "Color vision of the file", choices = cvd_modes, selected = "standard", selectize = FALSE)),
       extra)
 
+# ---- Map data ---------------------------------------------------------------
+# The streets on the map as a layer for QGIS, ArcGIS, or R, in longitude and latitude. A GeoPackage also holds the outline of the map and the city limits. Every row
+# names its source, because the license of the data asks for credit wherever it goes.
+map_data_formats <- c("GeoPackage (.gpkg)" = "gpkg", "GeoJSON (.geojson)" = "geojson")
+map_data_layers <- function(g) {
+  l <- g$lines; n <- nrow(l); has <- function(k, d) if (k %in% names(l)) l[[k]] else rep(d, n); src <- "OpenStreetMap contributors, ODbL"
+  yes <- function(k) ifelse(has(k, FALSE) %in% TRUE, "yes", "not tagged"); tx <- function(k) as.character(has(k, NA_character_))
+  streets <- st_sf(osm_id = tx("osm_id"), name = tx("name"), highway = tx("highway"), road_class = as.character(l$role), maxspeed = tx("maxspeed"), oneway = tx("oneway"), bridge = tx("bridge"), tunnel = tx("tunnel"),
+                   sidewalk = yes("walk_tag"), bike_facility = yes("bike_tag"), lit = yes("lit_tag"), length_m = round(1000 * l$km, 1), source = rep(src, n), geometry = st_geometry(l))
+  area <- if (is.null(g$shape)) st_buffer(center_of(g$lon, g$lat, g$crs_m), g$radius_m) else g$shape
+  out <- list(streets = streets, map_area = st_sf(place = g$place, source = "Overmaps", geometry = st_sfc(area[[1]], crs = g$crs_m)))
+  if (!is.null(g$inside)) out$city_limits <- st_sf(place = g$place, source = src, geometry = st_sfc(st_geometry(g$inside)[[1]], crs = g$crs_m))
+  lapply(out, st_transform, 4326)
+}
+write_map_data <- function(g, file, format = "gpkg") {
+  format <- if (isTRUE(format %in% map_data_formats)) format else "gpkg"; x <- map_data_layers(g); tmp <- tempfile(fileext = paste0(".", format)); on.exit(unlink(tmp))
+  if (format == "geojson") st_write(x$streets, tmp, driver = "GeoJSON", quiet = TRUE, layer_options = "RFC7946=YES")
+  else for (k in names(x)) st_write(x[[k]], tmp, layer = k, driver = "GPKG", quiet = TRUE, append = k != names(x)[1])
+  file.copy(tmp, file, overwrite = TRUE)
+}
+
+# ---- Place report -----------------------------------------------------------
+# One letter page: four maps of the place, a sentence for each, and a row of figures. `layers` holds the two extra downloads it uses. If one of them did not
+# arrive, a map that needs only the streets takes its place, so the report always has four.
+report_size <- c(8.5, 11)
+report_views <- function(layers) { v <- c("hierarchy", "nature", "blocks", "active"); v[2] <- if (is.null(layers$nature)) "direction" else "nature"; v[4] <- if (is.null(layers$active)) "speed" else "active"; v }
+place_report <- function(g, style = "print", units = "km", layers = list(), title = NULL) {
+  old_u <- unit_env$u; unit_env$u <- as_unit(units); on.exit(unit_env$u <- old_u, add = TRUE)
+  pal <- get_style(style); cm <- center_of(g$lon, g$lat, g$crs_m); views_in <- report_views(layers)
+  sentence <- function(x, k) { p <- strsplit(x, "(?<=[.!?])[[:space:]]+", perl = TRUE)[[1]]; p[min(k, length(p))] }      # the first sentence of these two only repeats the street total
+  one <- function(v) {
+    m <- make_map(g$lines, g$place, g$lon, g$lat, g$radius_m, g$crs_m, label_roads = FALSE, style = style, view = v, show_local = TRUE, shape = g$shape, inside = g$inside, detail = g$detail, center_txt = g$center_txt, units = units,
+                  paths = if (v == "active") layers$active, nature = if (v == "nature") layers$nature)[[1]]
+    vd <- view_data(v, g$lines, g$radius_m, cm, g$shape, g$detail, g$center_txt, unit_env$u, g$net, paths = if (v == "active") layers$active, nature = if (v == "nature") layers$nature)
+    # Type is set for a whole poster, so the furniture is thinned for a map a quarter of the size.
+    m$layers <- lapply(m$layers, function(l) { if (inherits(l$geom, "GeomText")) { small <- ggplot2::ggproto(NULL, l); small$aes_params$size <- 2.3; small } else l })
+    m + labs(caption = paste0("**", views[[v]], ".** ", sentence(vd$subtitle, if (v %in% c("hierarchy", "direction")) 2 else 1))) +
+      theme(plot.margin = margin(4, 8, 4, 8), legend.position = if (v == "direction") "none" else "bottom", legend.text = element_text(size = 5.8, color = pal$muted, margin = margin(l = 2, r = 2)), legend.title = element_text(size = 6.2), legend.key.width = unit(0.32, "cm"), legend.key.height = unit(0.28, "cm"), legend.key.spacing.y = unit(1, "pt"), legend.key.spacing.x = unit(3, "pt"), legend.margin = margin(4, 0, 6, 0),
+            plot.caption = element_textbox_simple(width = grid::unit(3.45, "in"), hjust = 0.5, family = body_font, size = 9, color = pal$ink, lineheight = 1.2, margin = margin(5, 0, 0, 0)))
+  }
+  maps <- lapply(views_in, one)
+  num <- c(list(list(value = fmt_km(sum(g$lines$km)), label = "Street mapped")), net_tiles(g$net)); num <- num[seq_len(min(5, length(num)))]
+  nd <- data.frame(x = seq_along(num), v = vapply(num, function(t) as.character(t$value), ""), l = str_wrap(vapply(num, function(t) as.character(t$label), ""), 16))
+  row <- ggplot(nd) + geom_text(aes(x, 1, label = v), family = head_font, size = 8, color = pal$ink) + geom_text(aes(x, 0.42, label = l), family = body_font, size = 2.9, color = pal$muted, lineheight = 0.95, vjust = 1) +
+    scale_x_continuous(limits = c(0.5, length(num) + 0.5)) + scale_y_continuous(limits = c(-0.5, 1.5)) + theme_void() + theme(panel.border = element_rect(color = pal$ring, fill = NA), plot.margin = margin(6, 8, 2, 8))
+  where <- if (is.null(g$shape)) paste0("within ", radius_txt(g$radius_m), " ", ulab(), " of ", g$center_txt %||% "the center") else if (!is.null(frame_of(g$shape))) paste(frame_words(frame_of(g$shape)), "around the center") else "inside the city limits"
+  fig <- patchwork::wrap_plots(c(maps, list(row)), design = "AB\nCD\nEE", heights = c(1, 1, 0.27)) + patchwork::plot_annotation(
+    title = title %||% g$place, subtitle = paste0("The streets ", where, ", in four maps and a row of figures."),
+    caption = paste0("Map data \u00a9 OpenStreetMap contributors (ODbL), ", format(Sys.Date(), "%B %Y"), ". Sidewalks, bike lanes, paths, and speed limits are what volunteers have mapped, so the real figures may be higher. Made with Overmaps ", OVERMAPS_VERSION, "."),
+    theme = theme(plot.title = element_text(family = head_font, size = 27, color = pal$ink, margin = margin(0, 0, 4, 0)), plot.subtitle = element_text(family = body_font, size = 11, color = pal$muted, margin = margin(0, 0, 8, 0)),
+                  plot.caption = element_text(family = body_font, size = 7.5, color = pal$faint, hjust = 0, margin = margin(8, 0, 0, 0)), plot.margin = margin(30, 34, 22, 34), plot.background = element_rect(fill = pal$bg, color = NA)))
+  fig$patches$annotation$caption <- paste(strwrap(fig$patches$annotation$caption, 150), collapse = "\n")
+  fig
+}
+
 # What a download will be, in words: the sheet, the pixels and dots per inch, or the note that vector files have none.
-print_note_text <- function(fmt, key, res) {
-  pl <- print_plan(key, fmt, res_pick(res)); sz <- paste0(pl$size_in[1], " \u00d7 ", pl$size_in[2], " inches")
+print_note_text <- function(fmt, key, res, turn = "upright") {
+  pl <- print_plan(key, fmt, res_pick(res), turn); sz <- paste0(pl$size_in[1], " \u00d7 ", pl$size_in[2], " inches")
   if (is.na(pl$dpi)) paste0(toupper(fmt), " is laid out for ", sz, " and stays sharp at any size. Type and lines grow with the sheet.")
   else paste0("Prints at ", sz, ": ", format(pl$px[1], big.mark = ","), " \u00d7 ", format(pl$px[2], big.mark = ","), " pixels (", pl$dpi, " dpi)",
               if (isTRUE(pl$capped)) paste0(". ", pl$want, " dpi would make the file too large at this size, so it uses fewer dots per inch to keep the file a manageable size.") else ".",
@@ -3260,21 +3543,39 @@ source_cities <- tagList("Ancient city streets: excavated remains drawn into ", 
                          " by volunteers (ODbL), read through the Overpass API.")
 # One quiet icon per kind of map. They are Noto emoji icons (Apache 2.0) from Iconify, kept as files in www/icons so the app needs no network for them.
 card_icon <- function(file) tags$img(src = paste0("icons/", file), alt = "", class = "home-icon-img", width = 64, height = 64)
+home_places <- c(Morgantown = "Morgantown, West Virginia", Dublin = "Dublin, Ireland", Calcutta = "Kolkata, West Bengal, India", Lawrence = "Lawrence, Kansas", Bloomington = "Bloomington, Indiana")
 home_page <- function() {
-  pick <- function(id, icon_file, title, blurb, source, label) div(class = "home-card",
-    card_icon(icon_file), tags$h2(title), p(blurb), div(class = "home-source", tags$strong("Source. "), source),
-    actionButton(id, tagList(label, span(class = "go-arrow", `aria-hidden` = "true", "\u2192")), class = "btn-primary home-go"))
+  js <- function(id, ...) sprintf("Shiny.setInputValue('%s', %s, {priority: 'event'})", id, jsonlite::toJSON(list(...), auto_unbox = TRUE))
+  now <- function(x) sub("\\}, \\{priority", ", t: Date.now()}, {priority", x)                      # a second press of the same card still counts
+  sample <- function(view, style, alt) tags$button(type = "button", class = "sample", onclick = now(js("go_sample", place = "Morgantown", view = view, style = style)),
+    tags$img(src = paste0("samples/", view, ".jpg"), alt = alt, loading = "lazy", width = 640, height = 800), span(class = "sample-name", views[[view]]))
+  old <- function(set, file, title, blurb, alt) tags$button(type = "button", class = "sample sample-wide", onclick = now(js("go_set", set = set)),
+    tags$img(src = paste0("samples/", file, ".jpg"), alt = alt, loading = "lazy", width = 640, height = 800), span(span(class = "sample-name", title), span(class = "sample-text", blurb)))
   div(class = "home", div(class = "home-inner",
       div(class = "home-hero", tags$h1("Geek out on streets"),
-          p("Every street map hides a pattern. Pick a town and find out which way its streets run, how fast they let you go, and how tightly they pack. Then go back a few thousand years and wander the roads of the ancient world.")),
-      div(class = "home-cards",
-          pick("go_current", "map-current.svg", "Current maps",
-               "Any town or city on Earth, mapped from its streets today. Choose from sixteen map types and four looks, then download a print at the size you need.",
-               source_current, "Open current maps"),
-          pick("go_history", "map-historical.svg", "Historical maps",
-               paste0("The roads of the Roman Empire, the caravan routes of Egypt's Eastern Desert, and the street plans of ", nrow(ancient_sites), " ancient cities, from Babylon to Pompeii."),
-               tagList(source_roads, " ", source_desert, " ", source_cities), "Open historical maps")),
-      p(class = "home-help", "New here? ", actionLink("go_help", "Help"), " explains every map type, and Settings has a Color vision choice that recolors the whole app.")))
+          p("Every street map hides a pattern. Name a place and see what yours is."),
+          div(class = "home-find", tags$label(class = "visually-hidden", `for` = "home_q", "Town, city, or street address"),
+              tags$input(id = "home_q", type = "text", class = "form-control", placeholder = "Town, city, or street address", autocomplete = "off", maxlength = max_link_chars),
+              tags$button(type = "button", id = "home_go", class = "btn btn-primary", "Map it")),
+          div(class = "home-try", span("Or try"), lapply(setdiff(names(home_places), "Morgantown"), function(k)
+              tags$button(type = "button", class = "chip", onclick = now(js("go_sample", place = k, view = "hierarchy", style = "classic")), k)))),
+      div(class = "home-block",
+          div(class = "home-head", card_icon("map-current.svg"), tags$h2("One town, many maps"), actionLink("go_current", "Open current maps")),
+          div(class = "samples",
+              sample("hierarchy", "classic", "Poster of the roads of Morgantown, West Virginia, by role"),
+              sample("nature", "classic", "Poster of the woods, parks, and water of Morgantown"),
+              sample("active", "dusk", "Poster of the sidewalks, bike lanes, and paths of Morgantown"),
+              sample("lights", "mono", "Poster of the street lights of Morgantown in black and white"))),
+      div(class = "home-block",
+          div(class = "home-head", card_icon("map-historical.svg"), tags$h2("Go back a few thousand years"), actionLink("go_history", "Open historical maps")),
+          div(class = "samples samples-3",
+              old("roads", "rome", "Roman roads", "The road network of an empire, by region", "Poster of Roman roads across Europe, North Africa, and the Near East"),
+              old("cities", "teo", "Ancient cities", paste(nrow(ancient_sites), "street plans, from Babylon to Pompeii"), "Poster of street density in Teotihuacan, Mexico"),
+              old("desert", "desert", "Egyptian desert", "Modeled camel routes of the Eastern Desert", "Poster of modeled camel routes in the Eastern Desert of Egypt"))),
+      p(class = "home-help", "New here? ", actionLink("go_help", "Help"), " explains every map type, and Settings has a Color vision choice that recolors the whole app."),
+      tags$details(class = "home-credits", tags$summary("Where the data comes from"),
+          div(class = "home-source", tags$strong("Current maps. "), source_current),
+          div(class = "home-source", tags$strong("Historical maps. "), source_roads, " ", source_desert, " ", source_cities))))
 }
 # The Help page follows the layout used in the other apps: a short lead, topics down the left, and each question closed until it is opened.
 help_section <- function(question, ..., open = FALSE) tags$details(class = "help-section", open = if (open) NA else NULL, tags$summary(question), div(class = "help-body", ...))
@@ -3297,8 +3598,9 @@ help_page <- function() {
               tags$li("Open Current maps in the header."),
               tags$li("Under Choose a place, type a town, a city, or a street address, then press Find."),
               tags$li("Under Shape the map, pick a Map type. Road hierarchy is a good first one."),
-              tags$li("Under Choose a look, pick Classic, Dusk, Mono, or Print. You can also give the poster your own title there."),
-              tags$li("Press Draw map. Changing the map type or the look afterward redraws at once from the streets already downloaded."))),
+              tags$li("On the Style tab, pick Classic, Dusk, Mono, or Print. You can also give the poster your own title there."),
+              tags$li("The map draws by itself once a place is found. Changing the map type or the look redraws from the streets already downloaded. Draw map draws it again, for example after a download that failed."),
+              tags$li("Set the size and file type on the Export tab, then press Download."))),
           help_section("Can I type a street address?",
             p("Yes. The same box takes a town, a city, or an address. Suggestions appear as you type. For a U.S. address with a city and state, the Census Bureau address file is asked too, which finds house numbers that general place search often misses.")),
           help_section("How do I switch between current and historical maps?",
@@ -3334,9 +3636,9 @@ help_page <- function() {
           help_section("What are the four looks?",
             p("Classic is warm paper with ink colors. Dusk is a dark navy sheet with bright roads. Mono is plain black and white and prints well on any printer. Print is a white sheet with Classic's colors and lighter shading, to save ink on a home color printer. The look changes colors only, never the data.")),
           help_section("Why are some map types dimmed?",
-            p("The map types are grouped under four headings. Population, Housing, Flood zones, and Commuting carry a U.S. only tag because they use U.S. government data. When the place you chose is outside the United States, they are dimmed with a note under the list. You can still pick one, in case a U.S. place was labeled unusually; the map then says there is nothing to show.")),
+            p("Population, Housing, Flood zones, and Commuting carry a U.S. only tag because they use U.S. government data. When the place you chose is outside the United States, they are dimmed with a note below them. You can still pick one, in case a U.S. place was labeled unusually; the map then says there is nothing to show.")),
           help_section("Can I change the title or hide the summary line?",
-            p("Yes. Under Choose a look, type your own title, or turn off Show the summary line. Both change the map on screen and the download. The source note at the bottom always stays, because the licenses of the map data require credit.")),
+            p("Yes. On the Style tab, type your own title, or turn off Show the summary line. Both change the map on screen and the download. The source note at the bottom always stays, because the licenses of the map data require credit.")),
           help_section("Why does a place look thin or empty?",
             p("Every map is built from what volunteers have mapped in OpenStreetMap, not from measured traffic or an official survey. Some places are mapped in great detail and others barely at all. Speed limits and street lights are tagged unevenly, so those maps say in their caption how much was found.")),
           help_section("What does the Color vision setting do?",
@@ -3369,7 +3671,15 @@ help_page <- function() {
           help_section("What is Print size?",
             p("The sheet size of the download, from 8 by 10 inches up to 24 by 30. Type and lines scale with the sheet. Very large sizes at high resolution are held to a file size that opens reliably, and the app says so when it does that.")),
           help_section("Can I get the numbers behind a map?",
-            p("Yes. Next to Download, Numbers (CSV) saves a small spreadsheet file with the place, the map type, the summary line and sources, the figures shown beside the map, and the amount in each legend class, in the units on screen. Below it, Alt text for this map holds a description of the map, ready to copy for a post or a document.")),
+            p("Yes. Next to Download, Numbers (CSV) saves a small spreadsheet file with the place, the map type, the summary line and sources, the figures shown beside the map, and the amount in each legend class, in the units on screen. Alt text for this map holds a description of the map, ready to copy for a post or a document.")),
+          help_section("How do I keep a map, or send it as a file?",
+            p("Press Save at the bottom of the Current maps panel. The map appears on My maps, where one press opens it again with the same place, size, map type, look, shape, and title. Send saves it as a small file you can email, and the other person opens it with Open a map file. The file holds the settings and a small picture, not the streets, so opening it may download them. It includes the place or address you typed. My maps stays on your computer and is offered only when Overmaps runs there.")),
+          help_section("What are the poster shapes?",
+            p("On the Style tab, Shape of the map makes the map a circle, a square, or a full page, and Sheet turns the paper upright or sideways. A square or a full page is cut from inside the circle, so it needs no new download, and the figures count only the streets it shows. Print sizes include A4 and A3.")),
+          help_section("What is the place report?",
+            p("One printed page, as a PDF, with four maps of the place, a sentence on each, and its street network figures. It needs two short extra downloads, for parks and water and for paths, so it takes a little longer than a single map.")),
+          help_section("Can I use the streets in a mapping program?",
+            p("Yes. On the Export tab, Map data saves the streets on the map with their names, road classes, speed limits, and other tags. GeoPackage also holds the outline of the map and the city limits and opens in QGIS and ArcGIS. GeoJSON holds the streets alone. The data is from OpenStreetMap contributors under the ODbL license, so credit them wherever you use it.")),
           help_section("How do I share a map?",
             p("On Current maps, draw the map, then copy the link under Share and send it. The other person pastes it into the place box of their own copy of Overmaps and presses Find, and the same place, map type, look, and color vision choice are drawn there. The link does not open by itself on another computer, because Overmaps runs on yours.")),
           help_section("Can I compare places?",
@@ -3379,7 +3689,7 @@ help_page <- function() {
             p("Only what a lookup needs. The text you type in the place box goes to Photon, an OpenStreetMap search service, as you type, unless you turn suggestions off in Settings. A U.S. address with a city and state also goes to the Census Bureau. The streets come from OpenStreetMap through the Overpass service. The Population and Housing maps ask the Census Bureau for the block groups inside the map, which sends only the map's coordinates and not the text you typed. Nothing is stored on a server, and there are no accounts."),
             p("Remember my settings keeps your choices in this browser only. Forget saved settings removes them.")),
           help_section("The map says no streets were found, or it is slow.",
-            p("The free Overpass servers are sometimes busy, so the app tries several in turn. Wait a minute and press Draw map again. A smaller radius is faster, and so is leaving Include every street off.")),
+            p("The free Overpass servers are sometimes busy, so the app tries several in turn. While it does, the rest of the app keeps working, and Cancel stops the download. Wait a minute and press Draw map again. A smaller radius is faster, and so is leaving Include every street off.")),
           help_section("What does the keyboard do?",
             p("Tab moves through every control in order, and focus is always outlined. Enter or Space presses a button. Esc leaves Expand.")),
           help_section("I found a mistake in a map.",
@@ -3426,7 +3736,7 @@ settings_page <- function() {
               actionLink("forget", "Forget saved settings"), "."))),
     div(class = "set-card",
         h2("Saved downloads"),
-        p(class = "fine", "To draw a place again quickly, the app keeps the streets of the last 40 places and the Census jobs files of each state used by the Commuting map on this computer. Clearing them is safe: anything needed is downloaded again."),
+        p(class = "fine", "My maps are kept separately and are not touched here. To draw a place again quickly, the app keeps the streets of the last 40 places and the Census jobs files of each state used by the Commuting map on this computer. Clearing them is safe: anything needed is downloaded again."),
         uiOutput("saved_data")),
     div(class = "set-card", h2("Download counts"), uiOutput("counts")))
 }
@@ -3445,22 +3755,29 @@ ui <- function(request) {
     nav_panel("Home", value = "home", home_page()),
     nav_panel("Current maps", value = "current", layout_sidebar(fillable = TRUE,
     sidebar = sidebar(
-      id = "sb", width = 360, resizable = TRUE,
+      id = "sb", width = 380, resizable = TRUE,
       open = list(desktop = "open", mobile = "always-above"),
-      section(1, "Choose a place",
+      div(class = "side-place",
+              div(class = "side-label", id = "place-label", "Choose a place"),
               div(class = "find-row",
                   textInput("query", tags$span(class = "visually-hidden", "Place"), placeholder = "Town, city, or street address", width = "100%"),
                   actionButton("find", "Find", class = "btn-outline-primary")),
               uiOutput("place_sugg"),
-              conditionalPanel("input.suggest", p(class = "fine", "Suggestions use Photon, an OpenStreetMap service, and for U.S. addresses the Census Bureau. See Settings in the header.")),
               uiOutput("place_card"),
               div(class = "addr-internal", hidden = NA,        # the address is read from the one box above; these hold what it found and are never shown
                   input_switch("use_addr", "Use the address", value = FALSE),
                   div(class = "find-row", textInput("addr", NULL, value = "", width = "100%"), actionButton("find_addr", "Locate")),
                   uiOutput("addr_sugg"), uiOutput("addr_status"))),
-      section(2, "Shape the map",
+      div(class = "side-tabs", navset_underline(id = "side_tab",
+        nav_panel("Map", value = "map",
               div(class = "view-picker grouped", grouped_view_picker("view", "Map type", "hierarchy")),
+              uiOutput("view_blurb"),
               uiOutput("view_avail"),
+              conditionalPanel("input.view == 'hierarchy'",
+                               input_switch("locals", "Show local streets", value = FALSE),
+                               input_switch("labels", "Label through routes", value = TRUE)),
+              conditionalPanel("input.view == 'density'",
+                               input_switch("relief", "Raise the density into spikes", value = FALSE)),
               div(class = "area-picker",
                   radioButtons("area", "Area", choices = c("Circle, city limits outlined" = "dim", "City limits only" = "city", "Circle only" = "circle"), selected = "dim", width = "100%")),
               div(class = "radius-head", span(class = "radius-title", "Units"),
@@ -3470,64 +3787,80 @@ ui <- function(request) {
               conditionalPanel("input.area == 'city' || (input.units == 'mi' ? input.radius * 1.609344 : input.radius) > 6",
                                input_switch("all_streets", "Include every street (slower)", value = FALSE),
                                uiOutput("detail_help")),
-              conditionalPanel("input.view == 'hierarchy'",
-                               input_switch("locals", "Show local streets", value = FALSE),
-                               input_switch("labels", "Label through routes", value = TRUE)),
-              conditionalPanel("input.view == 'density'",
-                               input_switch("relief", "Raise the density into spikes", value = FALSE))),
-      section(3, "Choose a look",
+              actionButton("reset", "Reset options", icon = icon("rotate-left"), class = "btn-outline-secondary btn-sm"),
+              accordion(open = FALSE, class = "more-panels",
+                accordion_panel("Explore this map",
+                  input_switch("inspect", "Click a street to inspect it", value = FALSE),
+                  conditionalPanel("input.inspect", input_switch("hl_all", "Highlight every piece of the street", value = TRUE)),
+                  div(class = "find-row street-find",
+                      textInput("street_q", tags$span(class = "visually-hidden", "Find a street by name"), placeholder = "Find a street by name", width = "100%"),
+                      actionButton("street_go", "Find", class = "btn-outline-primary")),
+                  uiOutput("street_found")),
+                accordion_panel("Compare places",
+                  p(class = "fine", "Draws this place and up to three others side by side at the same radius, map type, and style, with the numbers underneath."),
+                  div(class = "find-row",
+                      textInput("cmp_query", tags$span(class = "visually-hidden", "Other places"), placeholder = "e.g., Morgantown, WV; Savannah, GA", width = "100%"),
+                      actionButton("cmp_go", "Compare", class = "btn-outline-primary")),
+                  selectInput("cmp_preset", "Or add a well-known street plan", choices = compare_presets, selected = "", selectize = FALSE, width = "100%"),
+                  p(class = "fine", "Separate places with a semicolon, up to ", max_compare_extra, ". The first match for each name is used, so add the state or country for a small town. Draw the first map before comparing.")),
+                accordion_panel("About this map",
+                  p(class = "fine", "Every map type is built from how the community has tagged streets in OpenStreetMap, not from measured traffic. ",
+                    "Speed limits in particular are patchy in many places, and the map says how much is missing. ",
+                    "The city limit is the boundary mapped in OpenStreetMap, which can differ from the legal one. The circle view dims everything outside it; ",
+                    "\"City limits only\" draws just the inside, up to ", max_city_km2, " square kilometers. Without a boundary, or for a larger place, the map is a plain circle. Large areas in dense cities can be slow."),
+                  p(class = "fine", source_current),
+                  p(class = "fine", paste0("Overmaps ", OVERMAPS_VERSION, ". Copyright Abhik Roy. Released under the "),
+                    tags$a(href = "https://polyformproject.org/licenses/noncommercial/1.0.0", target = "_blank", rel = "noopener", "PolyForm Noncommercial License 1.0.0"),
+                    ". The newest version is at ", tags$a(href = "https://github.com/drabhikroy/overmaps/releases/latest", target = "_blank", rel = "noopener", "github.com/drabhikroy/overmaps/releases/latest"), "."))
+              )),
+        nav_panel("Style", value = "style",
+              div(class = "side-label", id = "look-label", "Choose a look"),
               div(class = "style-picker",
                   radioButtons("style", NULL, choiceNames = style_choice_names, choiceValues = names(styles),
                                selected = "classic", inline = TRUE, width = "100%")),
+              radioButtons("frame", "Shape of the map", choices = frame_choices, selected = "circle", inline = TRUE, width = "100%"),
+              conditionalPanel("input.area == 'city' && input.frame != 'circle'", p(class = "fine", "City limits only keeps the city's own outline. Choose another Area on the Map tab to use this shape.")),
+              radioButtons("turn", "Sheet", choices = turn_choices, selected = "upright", inline = TRUE, width = "100%"),
+              p(class = "fine", "A square or a full page is cut from inside the circle, so it needs no new streets, and the figures count only what it shows."),
               div(class = "poster-text",
                   textInput("poster_title", "Title", placeholder = "The place name", width = "100%"),
                   input_switch("show_summary", "Show the summary line", value = TRUE),
                   p(class = "fine", "The source note at the bottom always stays, because the map data's licenses require credit."))),
-      div(class = "draw-row",
-          actionButton("draw", "Draw map", icon = icon("map"), class = "btn-primary"),
-          actionButton("reset", "Reset options", icon = icon("rotate-left"), class = "btn-outline-secondary")),
-      uiOutput("need_draw"),
-      conditionalPanel("output.has_map == 'yes'",
-        div(class = "ctl", style = "margin-top: 1.1rem;",
-            div(class = "ctl-head", span(class = "step", 4), "Download"),
-            download_selects("format", "res", div(class = "span-2", selectInput("print_size", "Print size", choices = print_size_labels, selected = "8x10", selectize = FALSE)), "dl_cvd"),
-            div(class = "dl-row",
-                downloadButton("download", "Download", class = "btn-outline-primary"),
-                downloadButton("download_csv", "Numbers (CSV)", class = "btn-outline-secondary")),
-            uiOutput("print_note"),
-            uiOutput("alt_box")),
-        div(class = "ctl", div(class = "ctl-head", span(class = "step", 5), "Share"), uiOutput("share_box"))),
-      accordion(open = FALSE, class = "more-panels",
-        accordion_panel("Explore this map",
-          input_switch("inspect", "Click a street to inspect it", value = FALSE),
-          conditionalPanel("input.inspect", input_switch("hl_all", "Highlight every piece of the street", value = TRUE)),
-          div(class = "find-row street-find",
-              textInput("street_q", tags$span(class = "visually-hidden", "Find a street by name"), placeholder = "Find a street by name", width = "100%"),
-              actionButton("street_go", "Find", class = "btn-outline-primary")),
-          uiOutput("street_found")),
-        accordion_panel("Compare places",
-          p(class = "fine", "Draws this place and up to three others side by side at the same radius, map type, and style, with the numbers underneath."),
-          div(class = "find-row",
-              textInput("cmp_query", tags$span(class = "visually-hidden", "Other places"), placeholder = "e.g., Morgantown, WV; Savannah, GA", width = "100%"),
-              actionButton("cmp_go", "Compare", class = "btn-outline-primary")),
-          selectInput("cmp_preset", "Or add a well-known street plan", choices = compare_presets, selected = "", selectize = FALSE, width = "100%"),
-          p(class = "fine", "Separate places with a semicolon, up to ", max_compare_extra, ". The first match for each name is used, so add the state or country for a small town. Draw the first map before comparing.")),
-        accordion_panel("About this map",
-          p(class = "fine", "Every map type is built from how the community has tagged streets in OpenStreetMap, not from measured traffic. ",
-            "Speed limits in particular are patchy in many places, and the map says how much is missing. ",
-            "The city limit is the boundary mapped in OpenStreetMap, which can differ from the legal one. The circle view dims everything outside it; ",
-            "\"City limits only\" draws just the inside, up to ", max_city_km2, " square kilometers. Without a boundary, or for a larger place, the map is a plain circle. Large areas in dense cities can be slow."),
-          p(class = "fine", source_current),
-          p(class = "fine", paste0("Overmaps ", OVERMAPS_VERSION, ". Copyright Abhik Roy. Released under the "),
-            tags$a(href = "https://polyformproject.org/licenses/noncommercial/1.0.0", target = "_blank", rel = "noopener", "PolyForm Noncommercial License 1.0.0"),
-            ". The newest version is at ", tags$a(href = "https://github.com/drabhikroy/overmaps/releases/latest", target = "_blank", rel = "noopener", "github.com/drabhikroy/overmaps/releases/latest"), "."))
-      )
+        nav_panel("Export", value = "export",
+              conditionalPanel("output.has_map != 'yes'", p(class = "fine", "Choose a place first. Once its map is drawn, this is where you set the size and file type and share it.")),
+              conditionalPanel("output.has_map == 'yes'",
+                download_selects("format", "res", div(class = "span-2", selectInput("print_size", "Print size", choices = print_size_labels, selected = "8x10", selectize = FALSE)), "dl_cvd"),
+                uiOutput("print_note"),
+                div(class = "side-label", "Numbers"),
+                p(class = "fine", "The figures behind the map as a spreadsheet."),
+                downloadButton("download_csv", "Numbers (CSV)", class = "btn-outline-secondary"),
+                div(class = "side-label", "Place report"),
+                p(class = "fine", "One printed page with four maps of this place, a sentence on each, and its figures."),
+                downloadButton("report", "Place report (PDF)", class = "btn-outline-secondary"),
+                div(class = "side-label", "Map data"),
+                p(class = "fine", "The streets on the map, with their names and tags, for QGIS, ArcGIS, or R."),
+                div(class = "find-row", selectInput("data_format", span(class = "visually-hidden", "Map data format"), choices = map_data_formats, selectize = FALSE, width = "100%"), downloadButton("download_data", "Save", class = "btn-outline-secondary")),
+                uiOutput("alt_box"),
+                div(class = "side-label", "Share"), uiOutput("share_box"))))),
+      div(class = "side-foot",
+          uiOutput("need_draw"),
+          div(class = "draw-row",
+              actionButton("draw", "Draw map", icon = icon("map"), class = "btn-primary"),
+              conditionalPanel("output.has_map == 'yes'", class = "foot-dl", downloadButton("download", "Download", class = "btn-outline-primary")),
+              conditionalPanel("output.has_map == 'yes' && output.is_local == 'yes'", class = "foot-save", actionButton("save_map", "Save", icon = icon("bookmark"), class = "btn-outline-primary", title = "Save to My maps"))))
     ),
     div(class = "stage", style = "height: 100%; min-height: 0;",
         uiOutput("stats", class = "stats-slot", fill = FALSE),
-        card(class = "map-card", full_screen = TRUE,
-             card_body(fillable = TRUE, imageOutput("map", width = "100%", height = "100%", fill = TRUE)))))),
+        card(class = "map-card", full_screen = FALSE,
+             card_body(fillable = TRUE, imageOutput("map", width = "100%", height = "100%", fill = TRUE),
+               uiOutput("fetch_box", class = "fetch-slot", fill = FALSE),
+               div(class = "map-tools map-mode", role = "group", `aria-label` = "What to show",
+                   tags$button(type = "button", `data-mode` = "map", `aria-pressed` = "true", "Map"), tags$button(type = "button", `data-mode` = "poster", `aria-pressed` = "false", "Poster")),
+               div(class = "map-tools map-zoom", role = "group", `aria-label` = "Zoom",
+                   tags$button(type = "button", `data-zoom` = "in", `aria-label` = "Zoom in", "+"), tags$button(type = "button", `data-zoom` = "out", `aria-label` = "Zoom out", "\u2212"),
+                   tags$button(type = "button", `data-zoom` = "fit", "Fit"))))))),
     nav_panel("Historical maps", value = "history", history_page()),
+    nav_panel("My maps", value = "maps", my_maps_page()),
     nav_spacer(),
     nav_item(class = "tools-item",
              tags$button(type = "button", id = "expand-btn", class = "nav-link nav-btn expand-btn", onclick = "streetMapsToggleExpand()",
@@ -3541,15 +3874,58 @@ ui <- function(request) {
   )
 }
 
+# ---- Next to other cities ---------------------------------------------------
+# The street network figures of four well-known places, worked out once by data-raw/build_city_comparison.R with the same functions the map uses and saved with
+# the app, so a comparison needs no download. Without the file the section is left out.
+comparison_file <- "city_comparison.csv"
+read_comparison <- function(path) {
+  d <- tryCatch(utils::read.csv(path, stringsAsFactors = FALSE), error = function(e) NULL, warning = function(w) NULL)
+  need <- c("city", "junctions_per_km2", "dead_end_share", "one_way_share", "order", "radius_km", "taken")
+  if (is.null(d) || !all(need %in% names(d)) || nrow(d) == 0) return(NULL)
+  d
+}
+comparison_cities <- local({
+  saved <- NULL; read <- FALSE
+  function() { if (!read) { f <- history_file(comparison_file); if (length(f) == 1 && !is.na(f) && nzchar(f)) saved <<- read_comparison(f); read <<- TRUE }; saved }
+})
+comparison_scales <- function(net, place, units = "km", cities = comparison_cities()) {
+  if (is.null(net) || is.null(cities)) return(NULL)
+  mi <- identical(as_unit(units), "mi"); f <- if (mi) km_per_mile^2 else 1
+  pct <- function(x) paste0(round(100 * x), "%"); whole <- function(x) format(round(x), big.mark = ",")
+  one <- function(label, mine, theirs, fmt, low, high, top = NULL) {
+    ok <- is.finite(theirs); if (length(mine) != 1 || !is.finite(mine) || !any(ok)) return(NULL)
+    top <- top %||% (1.08 * max(mine, theirs[ok])); if (top <= 0) top <- 1
+    x <- function(v) round(5 + 210 * pmin(1, pmax(0, v / top)), 1); o <- order(theirs[ok]); nm <- cities$city[ok][o]; v <- theirs[ok][o]
+    words <- paste0(label, ". ", place, ": ", fmt(mine), ". ", paste0(nm, ": ", vapply(v, fmt, ""), collapse = "; "), ".")
+    div(class = "scale",
+        div(class = "scale-head", span(label), strong(fmt(mine))),
+        tags$svg(viewBox = "0 0 220 22", role = "img", `aria-label` = words, class = "scale-svg", tags$path(d = "M5 11H215", class = "scale-line"),
+                 lapply(seq_along(v), function(k) tags$circle(cx = x(v[k]), cy = 11, r = 4.6, class = "scale-dot", tags$title(paste0(nm[k], ": ", fmt(v[k]))))),
+                 tags$rect(x = x(mine) - 3.5, y = 2, width = 7, height = 18, rx = 3, class = "scale-here", tags$title(paste0(place, ": ", fmt(mine))))),
+        div(class = "scale-ends", span(low), span(high)),
+        div(class = "fine scale-list", paste0(nm, " ", vapply(v, fmt, ""), collapse = "; ")))
+  }
+  rows <- Filter(Negate(is.null), list(
+    one(paste0("Junctions per ", if (mi) "square mile" else "square km"), net$int_per_km2 * f, cities$junctions_per_km2 * f, whole, "Spread out", "Close together"),
+    one("Dead ends", net$dead_share, cities$dead_end_share, pct, "Few", "Many"),
+    one("One-way streets", net$oneway_share, cities$one_way_share, pct, "Few", "Many"),
+    one("Orderliness", net$order, cities$order, function(x) sprintf("%.2f", x), "No main direction", "Perfect grid", 1)))
+  if (length(rows) == 0) return(NULL)
+  r <- unique(round(cities$radius_km / (if (mi) km_per_mile else 1), 1))
+  tagList(div(class = "stat-head", "Next to other cities"),
+          div(class = "scales", rows, p(class = "fine", paste0("The bar is ", place, " and each dot is a city. The cities are measured within ", paste(r, collapse = " or "), if (mi) " miles" else " km",
+              " of the center, from streets mapped in ", paste(unique(substr(cities$taken, 1, 4)), collapse = " and "), ". A map of another size can differ for that reason alone."))))
+}
+
 # ---- Inspect a street -------------------------------------------------------
 # Where the map panel sits on the picture. The figure is drawn once on a picture device exactly as it is for the screen, and the layout the drawing
 # produced is read back from grid: the map is the largest panel, and its corners are converted to fractions of the picture. Reading the layout, rather than
 # a differently drawn copy, matters because text wraps and measures a little differently on other devices, which moved the panel by up to 0.03 of the height.
 # Returns the panel's edges as fractions of the picture (from the top left) and the map coordinates (meters) at those edges.
-map_panel <- function(p, style = "classic", size = fig_in, dpi = preview_dpi) {
+map_panel <- function(p, style = "classic", size = fig_in, dpi = preview_dpi, file = NULL) {
   showtext_opts(dpi = dpi); on.exit(showtext_opts(dpi = preview_dpi), add = TRUE)
-  f <- tempfile(fileext = ".png"); on.exit(unlink(f), add = TRUE)
-  ragg::agg_png(f, width = size[1], height = size[2], units = "in", res = dpi, background = get_style(style)$bg)
+  f <- file; if (is.null(f)) { f <- tempfile(fileext = ".png"); on.exit(unlink(f), add = TRUE) }       # with a file, the drawing is kept and used as the picture on screen
+  ragg::agg_png(f, width = size[1], height = size[2], units = "in", res = dpi, background = figure_bg(p, get_style(style)$bg))
   dev_id <- dev.cur(); on.exit(if (dev_id %in% dev.list()) dev.off(dev_id), add = TRUE)
   box <- tryCatch({
     print(p)
@@ -4212,10 +4588,12 @@ compare_rows <- function(lines, vh, vdir, net, units, detail) {
 # ---- Share links ------------------------------------------------------------
 # A link carries the place text, which match was chosen, the radius in the chosen unit, the map type, style, area, and switches.
 # It is read back defensively: anything unrecognized or out of range is ignored, and the values only ever go into form controls.
-share_params <- function(input, choice) {
+share_params <- function(input, choice, full = FALSE) {
   b <- function(x, default) if (is.null(x)) default else as.integer(isTRUE(x))
   p <- list(q = trimws(input$query %||% ""), c = choice, r = input$radius, u = as_unit(input$units), v = input$view, s = input$style, cv = if (isTRUE(input$cvd %in% cvd_modes) && input$cvd != "standard") input$cvd else NULL, a = input$area,
-            l = b(input$locals, 0L), lb = b(input$labels, 1L), as = b(input$all_streets, 0L), ua = b(input$use_addr, 0L), rl = b(input$relief, 0L), ad = trimws(input$addr %||% ""))
+            l = b(input$locals, 0L), lb = b(input$labels, 1L), as = b(input$all_streets, 0L), ua = b(input$use_addr, 0L), rl = b(input$relief, 0L), ad = trimws(input$addr %||% ""),
+            fr = if (isTRUE(input$frame %in% frame_choices) && input$frame != "circle") input$frame, tn = if (identical(input$turn, "sideways")) "sideways")
+  if (full) p <- c(p, list(pt = substr(trimws(gsub("[\r\n\t]+", " ", input$poster_title %||% "")), 1, max_title_chars), ss = b(input$show_summary, 1L), ps = print_key_of(input$print_size)))
   p <- Filter(function(x) length(x) == 1 && !is.na(x) && nzchar(as.character(x)), p)
   if (!nzchar(p$q %||% "")) return(NULL)
   p
@@ -4229,6 +4607,69 @@ share_url <- function(params, base = "") {
 is_share_link <- function(x) { x <- trimws(as.character(x %||% "")); length(x) == 1 && nchar(x) <= max_link_chars && grepl("^https?://[^[:space:]?]*[?]([^[:space:]]*&)?q=", x) }
 share_query <- function(link) sub("^[^?]*", "", trimws(link))
 is_local_host <- function(host) isTRUE(host %in% c("127.0.0.1", "localhost", "[::1]", "::1"))
+# ---- My maps ----------------------------------------------------------------
+# A saved map is one small text file: the settings that draw it (the same text a share link holds, plus the title and size) and a little picture. The same file is what
+# a person sends to someone else, so a file that is opened is treated like a link from a stranger: only known settings are read, the words are shown as plain text, the
+# picture must be a PNG, and nothing in it is ever run. The streets are not in the file, so opening one may download them.
+my_maps_dir <- function() { d <- file.path(data_dir(), "my_maps"); dir.create(d, showWarnings = FALSE, recursive = TRUE); d }
+max_map_file <- 3e6; max_my_maps <- 500
+map_id_ok <- function(id) length(id) == 1 && is.character(id) && grepl("^[0-9a-z_]{8,60}$", id)
+read_map_file <- function(path) {
+  if (length(path) != 1 || !file.exists(path) || file.size(path) > max_map_file) return(NULL)
+  x <- tryCatch(jsonlite::fromJSON(paste(readLines(path, warn = FALSE, encoding = "UTF-8"), collapse = "\n"), simplifyVector = FALSE), error = function(e) NULL)
+  if (!is.list(x) || !identical(x$app, "Overmaps") || !is.character(x$settings) || length(x$settings) != 1 || nchar(x$settings) > max_link_chars) return(NULL)
+  st <- parse_share(share_query(x$settings)); if (is.null(st)) return(NULL)
+  txt <- function(v, n) if (is.character(v) && length(v) == 1 && !is.na(v)) substr(gsub("[[:cntrl:]]+", " ", v), 1, n) else ""
+  pic <- x$picture; if (!(is.character(pic) && length(pic) == 1 && grepl("^iVBOR[A-Za-z0-9+/=]+$", pic))) pic <- NULL
+  list(app = "Overmaps", version = txt(x$version, 20), saved = txt(x$saved, 30), place = if (nzchar(txt(x$place, 120))) txt(x$place, 120) else substr(st$q, 1, 120), size = txt(x$size, 40), settings = sub("^[^?]*", "", x$settings), picture = pic)
+}
+write_map_file <- function(x, dir = my_maps_dir()) {
+  id <- paste0(format(Sys.time(), "%Y%m%d%H%M%S"), "_", substr(rlang::hash(list(x$settings, stats::runif(1), Sys.time())), 1, 10))
+  writeLines(jsonlite::toJSON(Filter(Negate(is.null), x), auto_unbox = TRUE), file.path(dir, paste0(id, ".overmap")), useBytes = TRUE); id
+}
+list_maps <- function(dir = my_maps_dir()) {
+  f <- sort(list.files(dir, pattern = "^[0-9a-z_]+[.]overmap$", full.names = TRUE), decreasing = TRUE); f <- f[seq_len(min(length(f), max_my_maps))]
+  x <- lapply(f, read_map_file); names(x) <- sub("[.]overmap$", "", basename(f)); Filter(Negate(is.null), x)
+}
+map_file_path <- function(id, dir = my_maps_dir()) if (map_id_ok(id)) { f <- file.path(dir, paste0(id, ".overmap")); if (file.exists(f)) f }
+my_maps_page <- function() {
+  div(class = "home my-maps", div(class = "home-inner",
+    div(class = "my-top", div(tags$h1("My maps"), p("Kept on this computer. Open one and it comes back as you left it.")),
+        div(class = "my-tools", tags$label(class = "visually-hidden", `for` = "my_find", "Find a saved map"),
+            tags$input(id = "my_find", type = "search", class = "form-control", placeholder = "Find a saved map", autocomplete = "off"),
+            fileInput("my_file_in", NULL, buttonLabel = "Open a map file", accept = ".overmap", placeholder = ""), actionButton("my_new", "New map", class = "btn-primary"))),
+    uiOutput("my_maps"), p(id = "my_none", class = "fine", role = "status", hidden = NA, "No saved map has that in its name."),
+    div(hidden = NA, downloadButton("my_send_file", "Send"))))
+}
+my_map_card <- function(id, m) {
+  st <- parse_share(m$settings); type <- views[[get_view(st$v)]]; look <- styles[[st$s %||% "classic"]]$label %||% "Classic"; name <- paste0(m$place, ", ", type)
+  press <- function(what) sprintf("Shiny.setInputValue('my_%s', {id: '%s', t: Date.now()}, {priority: 'event'})", what, id)
+  tags$article(class = "my-card", `data-name` = tolower(paste(m$place, type, look)),
+    tags$button(type = "button", class = "sample", onclick = press("open"), `aria-label` = paste("Open", name),
+                if (is.null(m$picture)) span(class = "my-blank") else tags$img(src = paste0("data:image/png;base64,", m$picture), alt = "", loading = "lazy")),
+    tags$h2(m$place), p(class = "fine", paste0(type, ". ", look, if (nzchar(m$size)) paste0(", ", m$size), ".")),
+    div(class = "my-acts", tags$button(type = "button", class = "btn btn-sm btn-outline-secondary", onclick = press("send"), `aria-label` = paste("Save a file of", name, "to send"), "Send"),
+        tags$button(type = "button", class = "btn btn-sm btn-outline-secondary", onclick = press("remove"), `aria-label` = paste("Remove", name), "Remove")))
+}
+
+# ---- Downloads that can be canceled -----------------------------------------
+# R does one thing at a time, so a slow map server used to hold up the whole app. When Overmaps runs normally, the downloads from OpenStreetMap are made by a second
+# R process that only fills the folder of saved streets. The page stays usable meanwhile, Cancel ends that process, and when the file arrives the map is made from it as
+# if it had been there all along. Without the callr package, and in the tests, downloads are made in place as before.
+fetch_env <- new.env(); fetch_env$background <- FALSE
+wait_for_streets <- function() stop(structure(class = c("overmaps_wait", "shiny.output.cancel", "shiny.silent.error", "error", "condition"), list(message = "", call = NULL)))
+worker_load <- function(dir) { setwd(dir); e <- new.env(parent = globalenv()); suppressPackageStartupMessages(sys.source("app.R", envir = e)); assign(".overmaps", e, envir = globalenv()); TRUE }
+worker_fetch <- function(a, note) {
+  e <- get(".overmaps", envir = globalenv())
+  tryCatch({ e$fetch_roads(a$lon, a$lat, a$radius_m, a$crs_m, a$shape, detail = a$detail, on_try = function(i, n, url, cap) writeLines(c(as.character(i), sub("^https?://([^/]+).*$", "\\1", url)), note)); list(ok = TRUE) },
+           error = function(err) list(ok = FALSE, message = conditionMessage(err)))
+}
+new_worker <- function(dir = getwd()) { w <- callr::r_session$new(wait = TRUE); w$call(worker_load, list(dir = dir)); w }
+fetch_words <- function(what, try, seconds) {
+  if (try > 1) paste0(if (try == 2) "The first server was busy, so a second one is being asked. " else paste0("The first ", try - 1, " servers were busy, so another is being asked. "), "This can take up to three minutes.")
+  else if (seconds > 20) "The map server is slow today. If it does not answer, another one is asked." else "This often takes a few seconds, and longer for a big city."
+}
+
 # Turn a query string into the settings it describes; invalid pieces are dropped.
 parse_share <- function(qs) {
   x <- tryCatch(shiny::parseQueryString(qs %||% ""), error = function(e) list())
@@ -4237,7 +4678,8 @@ parse_share <- function(qs) {
   pick <- function(k, ok) { v <- x[[k]]; if (length(v) == 1 && v %in% ok) v else NULL }
   flag <- function(k) { v <- x[[k]]; if (length(v) == 1 && v %in% c("0", "1")) v == "1" else NULL }
   out <- list(q = txt("q"), c = num("c", 1, 50), r = num("r", 0.1, 500), u = pick("u", c("km", "mi")), v = pick("v", names(views)), s = pick("s", names(styles)), cv = pick("cv", cvd_modes),
-              a = pick("a", c("dim", "city", "circle")), l = flag("l"), lb = flag("lb"), as = flag("as"), ua = flag("ua"), rl = flag("rl"), ad = txt("ad"), go = identical(x$go, "1"))
+              a = pick("a", c("dim", "city", "circle")), l = flag("l"), lb = flag("lb"), as = flag("as"), ua = flag("ua"), rl = flag("rl"), ad = txt("ad"),
+              fr = pick("fr", unname(frame_choices)), tn = pick("tn", unname(turn_choices)), pt = { v <- txt("pt"); if (!is.null(v)) substr(v, 1, max_title_chars) }, ss = flag("ss"), ps = pick("ps", names(print_sizes)), go = identical(x$go, "1"))
   if (!is.null(out$c)) out$c <- as.integer(out$c)
   if (is.null(out$q)) return(NULL)
   Filter(Negate(is.null), out)
@@ -4295,6 +4737,7 @@ server <- function(input, output, session) {
   # clickable in case a U.S. place was labeled unusually.
   place_is_us <- reactive({ p <- tryCatch(places(), error = function(e) NULL); if (is.null(p) || nrow(p) == 0) NA else is_us_label(p$label[selected()]) })
   observe(session$sendCustomMessage("viewAvail", list(off = if (isFALSE(place_is_us())) as.list(us_only_views) else list())))
+  output$view_blurb <- renderUI({ k <- get_view(input$view); p(class = "view-blurb", role = "status", strong(paste0(views[[k]], ". ")), view_blurbs[[k]]) })
   output$view_avail <- renderUI({
     if (!isFALSE(place_is_us())) return(NULL)
     p(class = "fine view-avail", id = "view-avail-note", role = "status",
@@ -4338,8 +4781,13 @@ server <- function(input, output, session) {
     updateSliderInput(session, "radius", min = pu$min, max = pu$max, value = pu$value, step = pu$step)
     session$sendCustomMessage("radiusUnit", u)
   }
+  asked_for <- ""
   observe({
     p <- places(); i <- selected()
+    # The list of matches reports its value a moment after it appears. That is not a new choice, and must not reset the radius or draw the map a second time.
+    ask <- paste(place_key(p, i), isolate(input$find), isolate(auto_find()), isolate(pick_count())); want_other <- isolate(restore$pending)$c %||% i
+    if (identical(ask, asked_for) && identical(as.integer(want_other), as.integer(i))) return()
+    asked_for <<- ask
     bb <- place_bbox(p, i)
     enc <- tryCatch(enclosing_radius_m(if ("boundary" %in% names(p)) p$boundary[[i]] else NULL, p$lon[i], p$lat[i], bb), error = function(e) NA_real_)
     plan <- radius_plan(if (is.finite(enc)) enc + max(150, 0.03 * enc) else enc)       # a little past the limits: the map circle is drawn 1.2% inside its radius
@@ -4354,6 +4802,7 @@ server <- function(input, output, session) {
       return()
     }
     apply_plan(plan)
+    session$sendCustomMessage("placeReady", list(label = p$label[i]))                    # the browser presses Draw map once the new radius has reached the slider
   })
   # Switching units keeps the same distance on the slider, shown in the other unit.
   unit_prev <- reactiveVal("km")
@@ -4383,6 +4832,11 @@ server <- function(input, output, session) {
     if (!is.null(st$a)) updateRadioButtons(session, "area", selected = st$a)
     for (k in c("l", "lb", "as", "ua", "rl")) if (!is.null(st[[k]])) bslib::update_switch(c(l = "locals", lb = "labels", as = "all_streets", ua = "use_addr", rl = "relief")[[k]], value = st[[k]])
     if (!is.null(st$ad)) updateTextInput(session, "addr", value = st$ad)
+    if (isTRUE(st$go)) {                                      # a map that is opened, unlike settings filled in at the start, says everything about the poster
+      updateRadioButtons(session, "frame", selected = st$fr %||% "circle"); updateRadioButtons(session, "turn", selected = st$tn %||% "upright")
+      updateTextInput(session, "poster_title", value = st$pt %||% ""); if (!is.null(st$ss)) bslib::update_switch("show_summary", value = st$ss)
+      if (!is.null(st$ps)) updateSelectInput(session, "print_size", selected = st$ps)
+    }
     unit_prev(as_unit(st$u))                                   # the units were set by the link, not by a click, so nothing should be converted
     restore$pending <- st; restore$q <- st$q; auto_find(isolate(auto_find()) + 1)
   }
@@ -4428,6 +4882,7 @@ server <- function(input, output, session) {
     for (k in c("locals", "all_streets", "use_addr", "inspect", "relief")) bslib::update_switch(k, value = FALSE)
     bslib::update_switch("labels", value = TRUE); updateTextInput(session, "addr", value = "")
     updateTextInput(session, "poster_title", value = ""); bslib::update_switch("show_summary", value = TRUE)
+    updateRadioButtons(session, "frame", selected = "circle"); updateRadioButtons(session, "turn", selected = "upright")
     unit_prev("km"); apply_plan(current_plan(), NULL, "km")
   })
 
@@ -4448,7 +4903,7 @@ server <- function(input, output, session) {
   # Compare: build both maps, show them in a window with the numbers, and offer the picture as a download.
   cmp <- reactiveVal(NULL)
   observeEvent(input$cmp_go, {
-    g <- tryCatch(geo(), error = function(e) NULL)
+    g <- tryCatch(geo_whole(), error = function(e) NULL)
     if (is.null(g)) { showNotification("Draw a map first, then compare it with another place.", type = "warning"); return() }
     res <- withProgress(message = "Drawing both places", value = 0.4, {
       tryCatch(compare_build(g, input$cmp_query, get_view(input$view), sid(), as_unit(input$units), isTRUE(input$all_streets),
@@ -4571,13 +5026,61 @@ server <- function(input, output, session) {
     }
   })
 
+  # Downloads in the background: one at a time, polled a few times a second. `ready` is asked before anything that needs a download. It says yes when the file is on this
+  # computer, and otherwise starts the download and stops the caller, which runs again when `fetch_tick` changes.
+  fetch_tick <- reactiveVal(0); fetch_info <- reactiveVal(NULL); fetch_failed <- new.env(); job <- NULL; worker <- NULL
+  end_worker <- function() { if (!is.null(worker)) try(worker$kill(), silent = TRUE); worker <<- NULL }
+  if (isTRUE(fetch_env$background)) { worker <- tryCatch(new_worker(), error = function(e) NULL); session$onSessionEnded(end_worker) }
+  ready <- function(what, lon, lat, radius_m, crs_m, shape = NULL, detail = "all") {
+    if (!isTRUE(fetch_env$background)) return(TRUE)
+    key <- roads_request(lon, lat, radius_m, crs_m, shape, detail)$cache
+    if (roads_saved(key)) return(TRUE)
+    fetch_tick()
+    if (!is.null(fetch_failed[[key]])) { msg <- fetch_failed[[key]]; rm(list = key, envir = fetch_failed); if (identical(msg, "cancel")) wait_for_streets(); stop(shiny::safeError(msg)) }
+    if (is.null(job) || !identical(job$key, key)) {
+      if (is.null(worker) || !worker$is_alive() || isTRUE(job$sent)) { end_worker(); worker <<- tryCatch(new_worker(), error = function(e) NULL) }      # another download was under way: it is no longer wanted
+      if (is.null(worker)) return(TRUE)                                    # no second process on this computer: download in place
+      if (!is.null(frame_of(shape))) shape <- NULL
+      job <<- list(key = key, what = what, sent = FALSE, since = Sys.time(), note = tempfile(), args = list(lon = lon, lat = lat, radius_m = radius_m, crs_m = crs_m, shape = shape, detail = detail, cache = key))
+      fetch_info(list(what = what, words = fetch_words(what, 1, 0)))
+    }
+    wait_for_streets()
+  }
+  finish_job <- function(failed = NULL) { if (!is.null(failed)) fetch_failed[[job$key]] <- failed; unlink(job$note); job <<- NULL; fetch_info(NULL) }
+  observe({
+    req(!is.null(fetch_info())); invalidateLater(300, session); if (is.null(job)) return()
+    if (is.null(worker) || !worker$is_alive()) { finish_job("The download stopped before it finished. Press Draw map to try again."); fetch_tick(isolate(fetch_tick()) + 1); return() }
+    if (identical(worker$get_state(), "busy") && identical(worker$poll_process(0), "ready")) {
+      m <- worker$read()
+      if (isTRUE(m$code == 200) && isTRUE(job$sent)) {
+        r <- m$result; finish_job(if (!is.null(m$error)) "The download stopped before it finished. Press Draw map to try again." else if (!isTRUE(r$ok)) r$message)
+        fetch_tick(isolate(fetch_tick()) + 1); return()
+      }
+    }
+    if (!job$sent && identical(worker$get_state(), "idle")) { worker$call(worker_fetch, list(a = job$args, note = job$note)); job$sent <<- TRUE }
+    try <- if (file.exists(job$note)) suppressWarnings(as.integer(readLines(job$note, n = 1, warn = FALSE))) else 1L
+    now <- list(what = job$what, words = fetch_words(job$what, if (length(try) == 1 && !is.na(try)) try else 1L, as.numeric(difftime(Sys.time(), job$since, units = "secs"))))
+    if (!identical(now, isolate(fetch_info()))) fetch_info(now)
+  })
+  observeEvent(input$fetch_cancel, {
+    if (is.null(job)) return()
+    finish_job(); end_worker(); worker <<- tryCatch(new_worker(), error = function(e) NULL)
+    showNotification("Download canceled. Press Draw map when you want to try again.", type = "message")
+  })
+  output$fetch_box <- renderUI({
+    f <- fetch_info(); if (is.null(f)) return(NULL)
+    div(class = "fetch-card", role = "status", strong(f$what), div(class = "fetch-bar", `aria-hidden` = "true", span()), p(f$words),
+        div(class = "fetch-row", actionButton("fetch_cancel", "Cancel", class = "btn-outline-primary"), span(class = "fine", "Everything else still works.")))
+  })
+  outputOptions(output, "fetch_box", suspendWhenHidden = FALSE)
+
   load_count <- 0
   current_addr_sig <- function() {
     addr <- trimws(input$addr %||% "")
     if (isTRUE(input$use_addr) && !isTRUE(input$area == "city") && nzchar(addr)) paste(addr, as.character(input$addr_choice %||% 1), sep = "|") else ""
   }
   # 2. Download and classify the streets when asked (the slow, network-bound step).
-  geo_load <- eventReactive(list(input$draw, auto_draw()), {
+  geo_load <- eventReactive(list(input$draw, auto_draw(), fetch_tick()), {
     req(!is.null(input$draw) || auto_draw() > 0)
     p <- places()
     shiny::validate(shiny::need(!is.null(p), "Type a place and click \"Find\" first."))
@@ -4586,7 +5089,7 @@ server <- function(input, output, session) {
     shiny::validate(shiny::need(length(i) == 1 && !is.na(i) && i >= 1 && i <= nrow(p),
                                 "Please pick one of the places listed, then draw again."))
     r_km <- if (!is.null(restore$radius_km)) restore$radius_km else suppressWarnings(as.numeric(input$radius) * (if (identical(as_unit(input$units), "mi")) km_per_mile else 1))
-    restore$radius_km <- NULL                              # only the first draw after opening a link uses the saved radius; after that, the slider rules
+    keep_radius <- restore$radius_km; restore$radius_km <- NULL                              # only the first draw after opening a link uses the saved radius; after that, the slider rules
     shiny::validate(shiny::need(length(r_km) == 1 && is.finite(r_km), "Please choose a radius."))
     radius_m <- as.integer(round(min(max(r_km, min_radius_km), max_radius_km) * 1000))
     lon <- p$lon[i]; lat <- p$lat[i]
@@ -4613,7 +5116,7 @@ server <- function(input, output, session) {
       shiny::validate(shiny::need(!inherits(hit, "lookup_failed"), "The address lookup did not answer. Please try again in a moment."))
       shiny::validate(shiny::need(!is.null(hit), paste0("OpenStreetMap could not find that address near ", near, ". Check the spelling, or turn off \"Center on a street address\".")))
       far_km <- as.numeric(st_distance(st_sfc(st_point(c(lon, lat)), crs = 4326), st_sfc(st_point(c(hit$lon, hit$lat)), crs = 4326)))[1] / 1000
-      if (far_km > 50) showNotification(sprintf("That address is about %d %s from %s, so the map is centered there.", round(far_km / (if (identical(as_unit(input$units), "mi")) km_per_mile else 1)), as_unit(input$units), near), type = "warning", duration = 10)
+      if (far_km > 50) showNotification(id = "far_address", sprintf("That address is about %d %s from %s, so the map is centered there.", round(far_km / (if (identical(as_unit(input$units), "mi")) km_per_mile else 1)), as_unit(input$units), near), type = "warning", duration = 10)
       lon <- hit$lon; lat <- hit$lat
       parts <- str_trim(strsplit(hit$label, ",")[[1]]); center_txt <- str_trunc(paste(head(parts, min(2, length(parts))), collapse = " "), 44)
     }
@@ -4626,9 +5129,9 @@ server <- function(input, output, session) {
     if (isTRUE(input$area == "city")) {
       sh <- city_shape(if ("boundary" %in% names(p)) p$boundary[[i]] else NULL, crs_m)
       if (is.null(sh)) {
-        showNotification("OpenStreetMap has no city boundary for this match, so the map shows a circle instead. Try another match.", type = "warning", duration = 10)
+        showNotification(id = "no_limits", "OpenStreetMap has no city boundary for this match, so the map shows a circle instead. Try another match.", type = "warning", duration = 10)
       } else if (as.numeric(st_area(sh)) > max_city_km2 * 1e6) {
-        showNotification(sprintf("This boundary covers %s square kilometers, more than the %d this app draws, so the map shows a circle instead.",
+        showNotification(id = "no_limits", sprintf("This boundary covers %s square kilometers, more than the %d this app draws, so the map shows a circle instead.",
                                  format(round(as.numeric(st_area(sh)) / 1e6), big.mark = ","), max_city_km2), type = "warning", duration = 12)
       } else shape <- sh
     }
@@ -4636,7 +5139,7 @@ server <- function(input, output, session) {
     inside <- NULL
     if (isTRUE(input$area == "dim")) {
       inside <- city_shape(if ("boundary" %in% names(p)) p$boundary[[i]] else NULL, crs_m)
-      if (is.null(inside)) showNotification("OpenStreetMap has no city boundary for this match, so the map shows a plain circle. Try another match.", type = "warning", duration = 10)
+      if (is.null(inside)) showNotification(id = "no_limits", "OpenStreetMap has no city boundary for this match, so the map shows a plain circle. Try another match.", type = "warning", duration = 10)
     }
     if (!is.null(shape)) {
       radius_m <- as.integer(round(shape_radius(shape)))
@@ -4645,6 +5148,7 @@ server <- function(input, output, session) {
     }
 
     detail <- detail_for(radius_m, isTRUE(input$all_streets))
+    tryCatch(ready(paste("Getting the streets of", short_title(p$label[i])), lon, lat, radius_m, crs_m, shape, detail), overmaps_wait = function(e) { restore$radius_km <- keep_radius; stop(e) })
     if (detail != "all") showNotification(if (detail == "main") "This area is large, so the map includes main streets only (local streets are left out to keep it fast)."
                                           else "This area is very large, so the map includes only highways, arterials, and major collectors.", type = "message", duration = 8)
     withProgress(message = "Getting streets", value = 0, {
@@ -4695,14 +5199,18 @@ server <- function(input, output, session) {
     } else list(g = w, tok = tok)
   }
   observe({
-    out <- tryCatch(compute_geo(), error = function(e) list(error = e, tok = list(err = conditionMessage(e), n = load_count)))
+    out <- tryCatch(compute_geo(), overmaps_wait = function(e) NULL, error = function(e) list(error = e, tok = list(err = conditionMessage(e), n = load_count)))
     if (!is.null(out) && !identical(out$tok, isolate(geo_state())$tok)) geo_state(out)
   }, priority = 10)
-  geo <- reactive({
+  geo_whole <- reactive({                                                  # the whole circle or city, before a poster shape is cut from it
     s <- geo_state(); req(s)
     if (!is.null(s$error)) stop(s$error)
     s$g
   })
+  frame_now <- reactive(if (isTRUE(input$frame %in% frame_choices)) input$frame else "circle")
+  turn_now <- reactive(if (isTRUE(input$turn %in% turn_choices)) input$turn else "upright")
+  sheet_now <- reactive(if (frame_now() == "circle" && turn_now() == "upright") fig_in else sheet_size(frame_now(), turn_now(), print_key()))
+  geo <- reactive({ g <- geo_whole(); f <- frame_now(); if (f == "circle") g else if (f == "square") apply_frame(g, f) else apply_frame(g, f, sheet_now(), get_view(input$view), show_summary()) })
   # A change that needs streets that were not downloaded (a larger radius, or a radius small enough that local streets are wanted) loads them on its own once the
   # slider has been still for a moment. Anything else that needs a download, such as a new place, still waits for Draw map.
   auto_reasons <- c("streets farther out", "the local streets", "the city limits")
@@ -4729,8 +5237,9 @@ server <- function(input, output, session) {
   paths_cache <- new.env(); paths_cache$key <- NULL; paths_cache$value <- NULL
   paths_data <- reactive({
     g <- geo(); req(identical(get_view(input$view), "active"))
-    key <- paste(g$lon, g$lat, g$radius_m, if (is.null(g$shape)) "circle" else round(as.numeric(st_area(g$shape))))
+    key <- paste(g$lon, g$lat, g$radius_m, frame_key(g$shape))
     if (!identical(key, paths_cache$key)) {                                  # one download per place on screen, kept while other options change
+      ready("Getting the bike and walking paths", g$lon, g$lat, g$radius_m, g$crs_m, g$shape, "paths")
       val <- withProgress(message = "Loading bike and walking paths", value = 0.5, load_paths(g$lon, g$lat, g$radius_m, g$crs_m, g$shape))
       paths_cache$key <- key; paths_cache$value <- val
     }
@@ -4741,8 +5250,9 @@ server <- function(input, output, session) {
   lights_cache <- new.env(); lights_cache$key <- NULL; lights_cache$value <- NULL
   lights_data <- reactive({
     g <- geo(); req(identical(get_view(input$view), "lights"))
-    key <- paste(g$lon, g$lat, g$radius_m, if (is.null(g$shape)) "circle" else round(as.numeric(st_area(g$shape))))
+    key <- paste(g$lon, g$lat, g$radius_m, frame_key(g$shape))
     if (!identical(key, lights_cache$key)) {
+      ready("Getting the street lamps", g$lon, g$lat, g$radius_m, g$crs_m, g$shape, "lights")
       val <- withProgress(message = "Loading street lamps", value = 0.5, load_lights(g$lon, g$lat, g$radius_m, g$crs_m, g$shape))
       lights_cache$key <- key; lights_cache$value <- val
     }
@@ -4753,8 +5263,9 @@ server <- function(input, output, session) {
   nature_cache <- new.env(); nature_cache$key <- NULL; nature_cache$value <- NULL
   nature_data <- reactive({
     g <- geo(); req(identical(get_view(input$view), "nature"))
-    key <- paste(g$lon, g$lat, g$radius_m, if (is.null(g$shape)) "circle" else round(as.numeric(st_area(g$shape))))
+    key <- paste(g$lon, g$lat, g$radius_m, frame_key(g$shape))
     if (!identical(key, nature_cache$key)) {
+      ready("Getting the parks and water", g$lon, g$lat, g$radius_m, g$crs_m, g$shape, "nature")
       val <- withProgress(message = "Loading parks and water", value = 0.5, load_nature(g$lon, g$lat, g$radius_m, g$crs_m, g$shape))
       nature_cache$key <- key; nature_cache$value <- val
     }
@@ -4765,7 +5276,7 @@ server <- function(input, output, session) {
   census_cache <- new.env(); census_cache$key <- NULL; census_cache$value <- NULL
   census_data <- reactive({
     g <- geo(); req(get_view(input$view) %in% c("census", "homes"))
-    key <- paste(g$lon, g$lat, g$radius_m, if (is.null(g$shape)) "circle" else round(as.numeric(st_area(g$shape))))
+    key <- paste(g$lon, g$lat, g$radius_m, frame_key(g$shape))
     if (!identical(key, census_cache$key)) {
       val <- withProgress(message = "Loading Census population", value = 0.5, load_census(g$lon, g$lat, g$radius_m, g$crs_m, g$shape))
       if (isTRUE(val$failed)) return(val)
@@ -4778,8 +5289,9 @@ server <- function(input, output, session) {
   places_cache <- new.env(); places_cache$key <- NULL; places_cache$value <- NULL
   places_data <- reactive({
     g <- geo(); req(get_view(input$view) %in% c("parking", "food"))
-    key <- paste(g$lon, g$lat, g$radius_m, if (is.null(g$shape)) "circle" else round(as.numeric(st_area(g$shape))))
+    key <- paste(g$lon, g$lat, g$radius_m, frame_key(g$shape))
     if (!identical(key, places_cache$key)) {
+      ready("Getting the parking and food places", g$lon, g$lat, g$radius_m, g$crs_m, g$shape, "places")
       val <- withProgress(message = "Loading parking and food places", value = 0.5, load_places(g$lon, g$lat, g$radius_m, g$crs_m, g$shape))
       places_cache$key <- key; places_cache$value <- val
     }
@@ -4791,8 +5303,9 @@ server <- function(input, output, session) {
   transit_cache <- new.env(); transit_cache$key <- NULL; transit_cache$value <- NULL
   transit_data <- reactive({
     g <- geo(); req(get_view(input$view) %in% c("transit", "stops"))
-    key <- paste(g$lon, g$lat, g$radius_m, if (is.null(g$shape)) "circle" else round(as.numeric(st_area(g$shape))))
+    key <- paste(g$lon, g$lat, g$radius_m, frame_key(g$shape))
     if (!identical(key, transit_cache$key)) {
+      ready("Getting the transit routes and stops", g$lon, g$lat, g$radius_m, g$crs_m, g$shape, "transit")
       val <- withProgress(message = "Loading transit routes and stops", value = 0.5, load_transit(g$lon, g$lat, g$radius_m, g$crs_m, g$shape))
       transit_cache$key <- key; transit_cache$value <- val
     }
@@ -4802,7 +5315,7 @@ server <- function(input, output, session) {
   flood_cache <- new.env(); flood_cache$key <- NULL; flood_cache$value <- NULL
   flood_data <- reactive({
     g <- geo(); req(identical(get_view(input$view), "flood"))
-    key <- paste(g$lon, g$lat, g$radius_m, if (is.null(g$shape)) "circle" else round(as.numeric(st_area(g$shape))))
+    key <- paste(g$lon, g$lat, g$radius_m, frame_key(g$shape))
     if (!identical(key, flood_cache$key)) {
       val <- withProgress(message = "Loading FEMA flood zones", value = 0.5, load_flood(g$lon, g$lat, g$radius_m, g$crs_m, g$shape))
       if (isTRUE(val$failed)) return(val)
@@ -4814,7 +5327,7 @@ server <- function(input, output, session) {
   commute_cache <- new.env(); commute_cache$key <- NULL; commute_cache$value <- NULL
   commute_data <- reactive({
     g <- geo(); req(identical(get_view(input$view), "jobs"))
-    key <- paste(g$lon, g$lat, g$radius_m, if (is.null(g$shape)) "circle" else round(as.numeric(st_area(g$shape))))
+    key <- paste(g$lon, g$lat, g$radius_m, frame_key(g$shape))
     if (!identical(key, commute_cache$key)) {
       val <- withProgress(message = "Loading Census jobs data", value = 0.3,
                           load_commute(g$lon, g$lat, g$radius_m, g$crs_m, g$shape, on_download = function(name, mb) setProgress(0.5, message = lodes_wait_text(name, mb),
@@ -4835,7 +5348,7 @@ server <- function(input, output, session) {
     make_map(g$lines, g$place, g$lon, g$lat, g$radius_m, g$crs_m, label_roads = isTRUE(input$labels), style = style, view = input$view, units = as_unit(input$units),
              show_local = isTRUE(input$locals), shape = g$shape, inside = g$inside, detail = g$detail, center_txt = g$center_txt, paths = pth,
              relief = isTRUE(input$relief), lights = lgt, nature = nat, census = cen, places = plc, flood = fld, commute = com, transit = trn,
-             title = title, show_summary = show_summary())
+             title = title, show_summary = show_summary(), sheet = sheet_now(), turn = turn_now())
   }
   built <- reactive(build_for(sid()))
   dl_style <- reactive(style_key(input$style, input$dl_cvd %||% "standard"))      # the file's own color vision, Standard unless the person changes it
@@ -4850,7 +5363,8 @@ server <- function(input, output, session) {
 
   # Inspect: when the switch is on, a click on the map finds the nearest street. The panel position is measured once per drawn figure.
   insp <- reactiveVal(NULL)
-  panel <- reactive(map_panel(built(), sid(), dpi = preview_dpi))      # measured at the dpi of the picture on screen: the layout shifts by a few pixels between dpi values
+  panel_seen <- list(p = NULL, at = NULL)                                # kept from the picture on screen, so the first click on a street needs no second drawing
+  panel <- reactive({ p <- built(); if (!is.null(panel_seen$at) && identical(panel_seen$p, p)) panel_seen$at else map_panel(p, sid(), size = sheet_now(), dpi = preview_dpi) })      # measured at the dpi of the picture on screen: the layout shifts by a few pixels between dpi values
   observeEvent(list(geo(), input$view), insp(NULL), ignoreInit = TRUE)
   observeEvent(input$map_click, {
     req(isTRUE(input$inspect)); g <- geo(); ck <- input$map_click
@@ -4864,7 +5378,7 @@ server <- function(input, output, session) {
   hl_idx <- reactiveVal(integer(0))
   show_hl <- function(idx) {
     hl_idx(idx)
-    pn <- tryCatch(panel(), error = function(e) NULL); g <- tryCatch(geo(), error = function(e) NULL)
+    pn <- if (length(idx)) tryCatch(panel(), error = function(e) NULL); g <- tryCatch(geo(), error = function(e) NULL)      # nothing to show needs no measuring, which costs a whole drawing
     lines <- if (is.null(pn) || is.null(g) || !length(idx)) list() else hl_polylines(g$lines, idx, pn, g$radius_m)
     session$sendCustomMessage("hl", list(lines = lines))
   }
@@ -4892,13 +5406,13 @@ server <- function(input, output, session) {
         if (nrow(it) > 8) paste0("and ", nrow(it) - 8, " more"))
   })
   output$stats <- renderUI({
-    vd <- vdata()
+    vd <- vdata(); g <- geo()
     tile <- function(t) div(class = paste("stat", t$cls), div(class = "stat-value", t$value),
                             div(class = "stat-label", t$label), div(class = "stat-note", t$note))
     card <- if (isTRUE(input$inspect)) inspect_card(insp(), as_unit(input$units))
     net <- if (length(vd$net_tiles)) tagList(div(class = "stat-head", "Street network"), div(class = "stat-row stat-mini", lapply(vd$net_tiles, tile)))
     do.call(div, c(list(class = "stat-row"), lapply(vd$tiles, tile), list(net), list(card),
-                   list(p(class = "fine zoom-hint", "Click the map to open it at full resolution. Click again to fit the window. Press Esc to close."))))
+                   list(comparison_scales(g$net, g$place, input$units)), list(p(class = "fine zoom-hint", "Scroll or pinch to zoom the map, and drag to move it."))))
   })
 
   # The page folds this column away while it is empty, and Shiny skips an output that is not showing, so left alone it would stay empty for good.
@@ -4908,14 +5422,16 @@ server <- function(input, output, session) {
     g <- geo(); vd <- vdata()
     p <- withProgress(message = "Drawing map", value = 0.5, built())
     f <- tempfile(fileext = ".png")
-    draw_figure(p, f, "png", sid(), preview = TRUE)
+    at <- map_panel(p, sid(), size = sheet_now(), dpi = preview_dpi, file = f)
+    if (is.null(at)) draw_figure(p, f, "png", sid(), preview = TRUE, size = sheet_now()) else panel_seen <<- list(p = p, at = at)
+    session$sendCustomMessage("mapFrame", if (is.null(at)) list() else list(x0 = at$x0, x1 = at$x1, y0 = at$y0, y1 = at$y1))
     list(src = f, contentType = "image/png", alt = fig_alt(g$place, vd, g$radius_m))
   }, deleteFile = TRUE)
 
   print_key <- reactive(if (isTRUE(input$print_size %in% names(print_sizes))) input$print_size else "8x10")
   output$print_note <- renderUI({
     fmt <- if (isTRUE(input$format %in% export_formats)) input$format else "png"
-    p(class = "fine", style = "margin-top: .6rem;", print_note_text(fmt, print_key(), input$res))
+    p(class = "fine", style = "margin-top: .6rem;", print_note_text(fmt, print_key(), input$res, turn_now()))
   })
   # The resolution menu: dots per inch for pictures, only "Vector" for PDF, SVG and EPS. The last picture choice comes back when switching to a picture.
   sync_resolution <- function(fmt_id, res_id) {
@@ -4939,16 +5455,16 @@ server <- function(input, output, session) {
     filename = function() {
       g <- tryCatch(geo(), error = function(e) NULL)
       fmt <- if (isTRUE(input$format %in% export_formats)) input$format else "png"
-      paste0("overmaps_", get_view(input$view), "_", file_slug(g$place), if (print_key() != "8x10") paste0("_", print_key()), res_suffix(fmt, input$res), "_", format(Sys.Date(), "%Y%m%d"), ".", format_ext[[fmt]])
+      paste0("overmaps_", get_view(input$view), "_", file_slug(g$place), if (frame_now() != "circle") paste0("_", frame_now()), if (print_key() != "8x10") paste0("_", print_key()), res_suffix(fmt, input$res), "_", format(Sys.Date(), "%Y%m%d"), ".", format_ext[[fmt]])
     },
     content = function(file) {
       fmt <- if (isTRUE(input$format %in% export_formats)) input$format else "png"
       g <- geo()
-      cached <- file.path(export_dir(), paste0(export_key(g$place, poster_title_now(), show_summary(), g$lon, g$lat, g$radius_m, g$shape, g$inside, input$view, dl_style(), print_key(),
-                                                          isTRUE(input$locals), isTRUE(input$labels), g$detail, g$center_txt, as_unit(input$units), fmt, isTRUE(input$relief), if (fmt %in% raster_formats) res_pick(input$res) else "vector", "v6"), ".", format_ext[[fmt]]))
+      cached <- file.path(export_dir(), paste0(export_key(g$place, poster_title_now(), show_summary(), g$lon, g$lat, g$radius_m, g$shape, g$inside, input$view, dl_style(), print_key(), frame_now(), turn_now(),
+                                                          isTRUE(input$locals), isTRUE(input$labels), g$detail, g$center_txt, as_unit(input$units), fmt, isTRUE(input$relief), if (fmt %in% raster_formats) res_pick(input$res) else "vector", "v7"), ".", format_ext[[fmt]]))
       if (!file.exists(cached)) {
         tmp <- tempfile(tmpdir = export_dir(), fileext = paste0(".", format_ext[[fmt]]))
-        sty <- dl_style(); draw_figure(if (identical(sty, sid()) && identical(poster_title_now(), poster_title())) built() else build_for(sty, poster_title_now()), tmp, fmt, sty, print_key = print_key(), res = res_pick(input$res))
+        sty <- dl_style(); draw_figure(if (identical(sty, sid()) && identical(poster_title_now(), poster_title())) built() else build_for(sty, poster_title_now()), tmp, fmt, sty, print_key = print_key(), res = res_pick(input$res), turn = turn_now())
         file.rename(tmp, cached); prune_exports()
       }
       file.copy(cached, file, overwrite = TRUE)
@@ -4956,6 +5472,53 @@ server <- function(input, output, session) {
       counts_tick(counts_tick() + 1)
     }
   )
+
+  # My maps. Saved on the computer the app runs on, so it is offered only when that is the person's own.
+  local_app <- reactive(is_local_host(session$clientData$url_hostname))
+  my_tick <- reactiveVal(0); my_sending <- reactiveVal(NULL)
+  output$is_local <- renderText(if (local_app()) "yes" else "no"); outputOptions(output, "is_local", suspendWhenHidden = FALSE)
+  save_map <- function() {
+    g <- geo(); st <- share_params(input, suppressWarnings(as.integer(input$choice %||% 1)), full = TRUE); req(!is.null(st))
+    f <- tempfile(fileext = ".png"); on.exit(unlink(f)); map_panel(built(), sid(), size = sheet_now(), dpi = 60, file = f)
+    pic <- if (file.exists(f)) jsonlite::base64_enc(readBin(f, "raw", file.size(f)))
+    old_u <- unit_env$u; unit_env$u <- as_unit(input$units); on.exit(unit_env$u <- old_u, add = TRUE)
+    x <- list(app = "Overmaps", version = OVERMAPS_VERSION, saved = format(Sys.time(), "%Y-%m-%d %H:%M"), place = poster_title_now() %||% g$place, size = if (identical(input$area, "city")) "city limits" else paste(radius_txt(g$radius_m), ulab()), settings = share_url(st), picture = if (!is.null(pic)) gsub("[\r\n]", "", pic))
+    for (id in names(Filter(function(m) identical(m$settings, sub("^[^?]*", "", x$settings)) && identical(m$place, x$place), list_maps()))) unlink(map_file_path(id))      # saving the same map again replaces it
+    write_map_file(x)
+  }
+  observeEvent(input$save_map, {
+    if (!local_app()) return()
+    id <- tryCatch(withProgress(message = "Saving to My maps", value = 0.5, save_map()), error = function(e) NULL)
+    if (is.null(id)) showNotification("Draw a map first, then save it.", type = "warning") else { my_tick(my_tick() + 1); showNotification("Saved to My maps.", type = "message") }
+  })
+  output$my_maps <- renderUI({
+    my_tick(); input$page
+    if (!local_app()) return(p("My maps works in the copy of Overmaps on your own computer. Here, use Share on the Export tab to keep a link to a map."))
+    m <- list_maps(); if (!length(m)) return(div(class = "my-empty", p("Nothing saved yet. Draw a map, then press Save at the bottom of the Current maps panel."), p(class = "fine", "Has someone sent you a map file? Press Open a map file and choose it.")))
+    div(class = "my-grid", Map(my_map_card, names(m), m))
+  })
+  open_map <- function(m) {
+    st <- parse_share(m$settings); if (is.null(st)) return(invisible(FALSE))
+    st$go <- TRUE; nav_select("page", "current"); restore$pending <- NULL; apply_settings(st); invisible(TRUE)
+  }
+  observeEvent(input$my_open, { f <- if (local_app()) map_file_path(input$my_open$id); m <- if (!is.null(f)) read_map_file(f); if (is.null(m)) showNotification("That map file could not be read.", type = "warning") else open_map(m) })
+  observeEvent(input$my_new, nav_select("page", "current"))
+  observeEvent(input$my_send, { if (local_app() && !is.null(map_file_path(input$my_send$id))) { my_sending(input$my_send$id); session$sendCustomMessage("pressDownload", list(id = "my_send_file")) } })
+  output$my_send_file <- downloadHandler(
+    filename = function() { m <- read_map_file(map_file_path(my_sending())); st <- parse_share(m$settings); paste0(file_slug(m$place), "_", get_view(st$v), ".overmap") },
+    content = function(file) { f <- map_file_path(my_sending()); req(local_app(), !is.null(f)); file.copy(f, file, overwrite = TRUE) })
+  outputOptions(output, "my_send_file", suspendWhenHidden = FALSE)
+  observeEvent(input$my_remove, {
+    f <- if (local_app()) map_file_path(input$my_remove$id); m <- if (!is.null(f)) read_map_file(f); if (is.null(m)) return()
+    showModal(modalDialog(title = "Remove this map?", paste0(m$place, " will be removed from My maps. This cannot be undone."), footer = tagList(modalButton("Keep it"), actionButton("my_remove_yes", "Remove", class = "btn-primary"))))
+  })
+  observeEvent(input$my_remove_yes, { f <- if (local_app()) map_file_path(input$my_remove$id); if (!is.null(f)) unlink(f); removeModal(); my_tick(my_tick() + 1) })
+  observeEvent(input$my_file_in, {
+    m <- if (local_app()) read_map_file(input$my_file_in$datapath[1])
+    if (is.null(m)) { showNotification("That is not an Overmaps map file, or it is damaged.", type = "warning"); return() }
+    same <- vapply(list_maps(), function(x) identical(x$settings, m$settings) && identical(x$place, m$place), NA); if (!any(same)) write_map_file(m)
+    my_tick(my_tick() + 1); open_map(m)
+  })
 
   # Saved downloads in Settings: read again each time the page is opened, and after each clear.
   saved_tick <- reactiveVal(0)
@@ -4975,6 +5538,19 @@ server <- function(input, output, session) {
   output$download_csv <- downloadHandler(
     filename = function() { g <- tryCatch(geo(), error = function(e) NULL); paste0("overmaps_", get_view(input$view), "_", file_slug(g$place), "_numbers_", format(Sys.Date(), "%Y%m%d"), ".csv") },
     content = function(file) { g <- geo(); write_numbers_csv(map_numbers(vdata(), g$place, input$view, as_unit(input$units)), file) }
+  )
+  output$download_data <- downloadHandler(
+    filename = function() { g <- tryCatch(geo(), error = function(e) NULL); paste0("overmaps_streets_", file_slug(g$place), "_", format(Sys.Date(), "%Y%m%d"), ".", if (identical(input$data_format, "geojson")) "geojson" else "gpkg") },
+    content = function(file) write_map_data(geo(), file, input$data_format)
+  )
+  output$report <- downloadHandler(
+    filename = function() { g <- tryCatch(geo_whole(), error = function(e) NULL); paste0("overmaps_report_", file_slug(g$place), "_", format(Sys.Date(), "%Y%m%d"), ".pdf") },
+    content = function(file) withProgress(message = "Making the place report", value = 0.1, {
+      g <- geo_whole(); get_one <- function(f, words, at) { setProgress(at, detail = words); tryCatch(f(g$lon, g$lat, g$radius_m, g$crs_m, g$shape), error = function(e) NULL) }
+      layers <- list(nature = get_one(load_nature, "Parks and water", 0.2), active = get_one(load_paths, "Bike and walking paths", 0.4))
+      setProgress(0.6, detail = "Drawing four maps"); st <- if (identical(split_style(sid())$name, "classic")) sid() else "print"
+      draw_figure(place_report(g, st, as_unit(input$units), layers, poster_title_now()), file, "pdf", st, size = report_size)
+    })
   )
   # Alt text for posting the picture: the same description the map on screen carries, ready to copy.
   output$alt_box <- renderUI({
@@ -5011,6 +5587,17 @@ server <- function(input, output, session) {
   # The Home page cards, and the header tabs, move between the three pages. A shared link always opens the current maps.
   observeEvent(input$go_current, nav_select("page", "current"))
   observeEvent(input$go_history, nav_select("page", "history"))
+  # A sample map or a place name on Home opens Current maps and draws it, the same way a shared link does.
+  observeEvent(input$go_sample, {
+    sm <- input$go_sample; k <- as.character(sm$place %||% "")
+    if (!isTRUE(k %in% names(home_places))) return()
+    nav_select("page", "current"); restore$pending <- NULL
+    apply_settings(list(q = home_places[[k]], u = as_unit(input$units), v = get_view(sm$view), s = if (isTRUE(sm$style %in% names(styles))) sm$style else "classic", a = "dim", go = TRUE))
+  })
+  observeEvent(input$go_set, {
+    if (!isTRUE(input$go_set$set %in% names(history_sets))) return()
+    nav_select("page", "history"); nav_select("h_tab", input$go_set$set)
+  })
   observeEvent(input$go_help, nav_select("page", "help"))
   observeEvent(input$h_set, if (isTRUE(input$h_set %in% names(history_sets))) nav_select("h_tab", input$h_set))
   observeEvent(input$cvd, session$sendCustomMessage("cvdClass", if (isTRUE(input$cvd %in% cvd_modes)) input$cvd else "standard"))     # the whole page, not only the maps, follows the choice
@@ -5171,4 +5758,4 @@ home_port <- 4187L
 port_is_free <- function(port, host = "127.0.0.1") tryCatch({ httpuv::randomPort(min = port, max = port, host = host, n = 1); TRUE }, error = function(e) FALSE)
 app_options <- function(free = port_is_free) if (is.null(getOption("shiny.port")) && free(home_port)) list(port = home_port) else list()
 
-shinyApp(ui, server, options = app_options())
+shinyApp(ui, server, options = app_options(), onStart = function() fetch_env$background <- requireNamespace("callr", quietly = TRUE))
